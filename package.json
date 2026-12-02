@@ -1,0 +1,44 @@
+{
+  "name": "modelhub",
+  "version": "0.1.0",
+  "description": "Zero-dependency local OpenAI-compatible LLM API gateway & visual manager with key vault, alias failover, usage ledger, and Client/Workspace/Session model bindings.",
+  "license": "MIT",
+  "type": "module",
+  "main": "src/server.mjs",
+  "bin": {
+    "modelhub": "bin/modelhub.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Hatsuki009/ModelHub.git"
+  },
+  "homepage": "https://github.com/Hatsuki009/ModelHub#readme",
+  "bugs": {
+    "url": "https://github.com/Hatsuki009/ModelHub/issues"
+  },
+  "keywords": [
+    "llm",
+    "openai-compatible",
+    "api-gateway",
+    "local-first",
+    "model-router",
+    "failover",
+    "deepseek",
+    "ollama"
+  ],
+  "files": [
+    "bin/",
+    "src/",
+    "ui/",
+    "scripts/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node bin/modelhub.mjs",
+    "test": "node --test test/"
+  }
+}

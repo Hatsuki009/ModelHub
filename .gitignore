@@ -1,0 +1,8 @@
+# 本地敏感数据（含真实 API Key 与用量账本）严禁入库
+data/
+*.local.json
+*.bak
+*.log
+node_modules/
+.DS_Store
+Thumbs.db

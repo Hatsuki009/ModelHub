@@ -1,0 +1,126 @@
+# ModelHub
+
+**零外部依赖的本地多端兼容模型 API 管理器与 OpenAI 兼容网关**。
+
+把各家模型接口（DeepSeek 官方/中转、GLM、Gemini OpenAI 兼容端点、OpenAI、本机 Ollama 等）的 Base URL、API Key 与逻辑别名统一收口到本机 `http://127.0.0.1:3738`，避免在每个 IDE、Agent / Harness 或脚本里重复填 Key。
+
+---
+
+## 核心特性
+
+1. **标准 OpenAI 兼容本地网关（`http://127.0.0.1:3738/v1`）**
+   - 完整支持 `GET /v1/models`、`POST /v1/chat/completions`（流式 SSE 与非流式，原样透传 `reasoning_content` / `tool_calls`）及 `POST /v1/embeddings`。
+   - 默认严格绑定回环地址 `127.0.0.1`，不对外网/局域网暴露。
+2. **零构建本地可视化管理界面**
+   - 纯 Node.js ESM（零第三方 npm 依赖，Node `>= 18` 开箱即用），浏览器打开 `http://127.0.0.1:3738` 即可操作。
+   - **供应商与密钥**：集中增删改查、启停开关、一键连通测速与上游模型拉取；真实 API Key 仅以原子写入落盘在本地 `data/providers.json`（受 `.gitignore` 严格保护），**前端永不明文回显**。
+   - **从 DSH 一键只读导入**：自动扫描本机 `~/.dsh/.credentials.yaml` 与 `profiles/*/cordis.patch.yml`，脱敏预览并勾选导入供应商与密钥，绝不改动 DSH 原文件。
+3. **逻辑别名与自动主备切换（Failover）**
+   - 三层模型解析：`逻辑别名（如 chat-fast / chat-pro / extract-cheap）` → `显式寻址（providerId/model）` → `直名匹配`。
+   - 支持为每个逻辑别名配置主路线与多个备选节点，主上游连接失败、超时或命中 `408/429/5xx` 自动容灾降级。
+4. **客户端 → 工作区 → 会话 三级默认模型管理**
+   - 继承优先级：**会话单独指定 ＞ 工作区默认 ＞ 客户端默认 ＞ 沿用请求原模型**。
+   - 会话默认按所属工作区运行，改动工作区默认模型后自动批量跟随；单个会话也可随时覆盖或一键恢复默认。
+   - 支持一键只读发现本机 DSH（`~/.dsh/sessions`）与 fishmem Studio 会话（Node `>= 22.15` 原生 zstd 还原真实工作区路径），同时支持网关请求头实时路由与 `GET /api/bindings/resolve` 查询。
+5. **实测用量、耗时与来源账本**
+   - 按月追加落盘 `data/ledger-YYYY-MM.jsonl`，仅记录元数据（时间、来源、模型、实际路由、首字延迟 TTFT、总耗时、实测/估算 Token、主备切换状态），**默认不保存对话正文**。
+   - 支持 `X-ModelHub-Source` 请求头与 API Key 前缀（如 `mh-cursor`、`mh-dsh`、`mh-fishmem-studio`）自动区分多端来源。
+
+---
+
+## 快速开始
+
+### 1. 环境要求
+- Node.js `>= 18`（推荐 `>= 22.15` 以启用原生 zstd 解析 DSH 会话元数据）
+- 零 `npm install`，克隆即可运行
+
+### 2. 启动服务
+
+**跨平台命令行（Windows / macOS / Linux）：**
+```bash
+git clone https://github.com/Hatsuki009/ModelHub.git
+cd ModelHub
+npm start
+# 或自定义参数：
+node bin/modelhub.mjs --host 127.0.0.1 --port 3738 --data-dir ./data
+```
+
+**Windows 一键启动与桌面快捷方式：**
+```powershell
+# 防重复启动，已运行则直接打开浏览器管理界面
+powershell -ExecutionPolicy Bypass -File .\scripts\launch-modelhub.ps1
+
+# 在桌面生成「ModelHub 网关」一键快捷方式 (.lnk)
+powershell -ExecutionPolicy Bypass -File .\scripts\create-shortcut.ps1
+```
+
+启动后访问：
+- 可视化管理台：`http://127.0.0.1:3738`
+- OpenAI 兼容网关：`http://127.0.0.1:3738/v1`
+
+---
+
+## 多端接入示例
+
+### Cursor / OpenAI 兼容 IDE
+- **Override OpenAI Base URL**：`http://127.0.0.1:3738/v1`
+- **API Key**：`mh-cursor`（用于账本自动归类来源；如开启了严格本地令牌校验，则填入管理台生成的本地令牌）
+- **Custom Models**：`chat-fast`、`chat-pro` 或任意 `providerId/model`
+
+### DSH / fishmem Studio / 脚本
+```bash
+export OPENAI_BASE_URL="http://127.0.0.1:3738/v1"
+export OPENAI_API_KEY="mh-script"
+```
+
+携带三元组上下文头以启用「客户端 → 工作区 → 会话」三级默认模型路由：
+```bash
+curl http://127.0.0.1:3738/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer mh-my-agent" \
+  -H "X-ModelHub-Workspace: /path/to/workspace" \
+  -H "X-ModelHub-Session: session-001" \
+  -d '{"model":"auto","messages":[{"role":"user","content":"你好"}]}'
+```
+
+---
+
+## 目录结构
+
+```text
+ModelHub/
+├── bin/
+│   └── modelhub.mjs          # CLI 启动入口
+├── src/
+│   ├── server.mjs            # HTTP 服务：/v1/* 网关 + /api/* 管理接口 + 静态 UI
+│   ├── store.mjs             # 原子配置读写与密钥脱敏
+│   ├── router.mjs            # 三层模型解析与 /v1/models 聚合
+│   ├── proxy.mjs             # 非流式 / SSE 流式转发、主备 Failover 与用量旁路采集
+│   ├── probe.mjs             # 供应商测速连通与上游模型拉取
+│   ├── ledger.mjs            # 按月 JSONL 账本与多维统计聚合
+│   ├── dsh-importer.mjs      # 本机 DSH 只读扫描与一键导入
+│   ├── bindings.mjs          # 客户端 → 工作区 → 会话三级模型策略与本地会话发现
+│   └── defaults.mjs          # 默认网关配置、供应商骨架与逻辑别名模板
+├── ui/                       # 零构建原生 HTML / CSS / ESM 管理台
+├── scripts/                  # Windows 一键启动与桌面快捷方式脚本
+├── test/                     # Node 内置测试套件 (node --test)
+└── data/                     # 本地运行期配置与账本（已在 .gitignore 忽略，绝不入库）
+```
+
+---
+
+## 运行测试
+
+```bash
+npm test
+```
+
+## 安全说明
+
+- 所有真实 API Key、本地访问令牌、会话绑定与用量账本均仅存储在本地 `data/` 目录，默认已写入 `.gitignore`。
+- 网关默认强制校验回环监听地址（`127.0.0.1` / `localhost` / `::1`），防止意外暴露至局域网或公网。
+- 管理端所有接口永不明文回显已保存的 API Key。
+
+## License
+
+[MIT](./LICENSE)

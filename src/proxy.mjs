@@ -1,0 +1,776 @@
+// modelhub/src/proxy.mjs —— OpenAI 兼容转发引擎（非流式 / SSE 流式 / Embeddings / 主备 Failover / 实测用量记账）
+
+import { randomUUID } from 'node:crypto';
+import { appendLedger } from './ledger.mjs';
+import { resolveRoute } from './router.mjs';
+import { loadBindings, resolveEffectiveBinding, upsertSession, upsertWorkspace } from './bindings.mjs';
+
+export function buildUpstreamUrl(baseUrl, pathSuffix) {
+  const cleanBase = String(baseUrl ?? '').trim().replace(/\/+$/, '');
+  const cleanPath = String(pathSuffix ?? '').startsWith('/') ? pathSuffix : `/${pathSuffix}`;
+  return `${cleanBase}${cleanPath}`;
+}
+
+export function extractBearerToken(req) {
+  const auth = String(req.headers?.authorization ?? '').trim();
+  if (/^bearer\s+/i.test(auth)) {
+    return auth.replace(/^bearer\s+/i, '').trim();
+  }
+  const apiKeyHeader = String(req.headers?.['x-api-key'] ?? '').trim();
+  return apiKeyHeader;
+}
+
+/**
+ * 本地网关鉴权（默认本机免强校验，开启 requireLocalToken 后强制匹配令牌）。
+ */
+export function checkLocalAuth(req, settings) {
+  if (!settings?.requireLocalToken) {
+    return { ok: true, matchedLabel: '' };
+  }
+  const token = extractBearerToken(req);
+  if (!token) {
+    return { ok: false, error: '网关已开启本地令牌校验，请提供 Authorization: Bearer <token>' };
+  }
+  const tokens = Array.isArray(settings.localTokens) ? settings.localTokens : [];
+  const hit = tokens.find((t) => t.token === token);
+  if (!hit) {
+    return { ok: false, error: '无效的本地访问令牌' };
+  }
+  return { ok: true, matchedLabel: hit.label || '' };
+}
+
+/**
+ * 三级来源识别：
+ *   1. X-ModelHub-Source / X-Client-Source 请求头
+ *   2. 令牌标签（localTokens label）或 Bearer key 前缀 `mh-<source>`（如 mh-cursor / mh-dsh / mh-fishmem）
+ *   3. User-Agent 兜底推断
+ */
+export function detectSource(req, settings, matchedLabel = '') {
+  const hdr = String(
+    req.headers?.['x-modelhub-source']
+    ?? req.headers?.['x-client-source']
+    ?? '',
+  ).trim();
+  if (hdr) return sanitizeSource(hdr);
+
+  if (matchedLabel) return sanitizeSource(matchedLabel);
+
+  const token = extractBearerToken(req);
+  if (token) {
+    const tokens = Array.isArray(settings?.localTokens) ? settings.localTokens : [];
+    const hit = tokens.find((t) => t.token === token);
+    if (hit?.label) return sanitizeSource(hit.label);
+    if (/^mh[-_:]/i.test(token)) {
+      const tag = token.replace(/^mh[-_:]/i, '').trim();
+      if (tag) return sanitizeSource(tag);
+    }
+  }
+
+  const ua = String(req.headers?.['user-agent'] ?? '').toLowerCase();
+  if (ua.includes('fishmem')) return 'fishmem';
+  if (ua.includes('cursor')) return 'cursor';
+  if (ua.includes('dsh')) return 'dsh';
+  if (ua.includes('openai/python') || ua.includes('python-httpx') || ua.includes('python-requests')) return 'python-sdk';
+  if (ua.includes('openai/js') || ua.includes('node')) return 'node-script';
+  if (ua.includes('curl/')) return 'curl';
+  return 'unknown';
+}
+
+function sanitizeSource(raw) {
+  const s = String(raw ?? '').trim().slice(0, 48).replace(/[^a-zA-Z0-9._:/-]/g, '-');
+  return s || 'unknown';
+}
+
+function safeDecodeHeader(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+/**
+ * 提取请求的客户端 / 工作区 / 会话三元组上下文。
+ */
+export function detectRequestContext(req, settings, matchedLabel = '') {
+  const source = detectSource(req, settings, matchedLabel);
+  const workspaceKey = safeDecodeHeader(
+    req.headers?.['x-modelhub-workspace']
+    ?? req.headers?.['x-workspace']
+    ?? '',
+  );
+  const sessionKey = safeDecodeHeader(
+    req.headers?.['x-modelhub-session']
+    ?? req.headers?.['x-session-id']
+    ?? '',
+  );
+  const bypassBinding = /^(1|true|yes)$/i.test(String(req.headers?.['x-modelhub-bypass-binding'] ?? '').trim());
+  return { clientId: source, workspaceKey, sessionKey, bypassBinding };
+}
+
+function maybeAutoRegisterContext(dataDir, ctx) {
+  try {
+    if (!ctx.clientId || ctx.clientId === 'unknown') return;
+    if (ctx.workspaceKey && ctx.sessionKey) {
+      upsertSession(dataDir, {
+        clientId: ctx.clientId,
+        workspaceKey: ctx.workspaceKey,
+        sessionKey: ctx.sessionKey,
+      });
+    } else if (ctx.workspaceKey) {
+      upsertWorkspace(dataDir, {
+        clientId: ctx.clientId,
+        key: ctx.workspaceKey,
+      });
+    }
+  } catch {
+    // 旁路登记失败绝不阻塞主转发
+  }
+}
+
+/** 仅在上游不返回 usage 时的粗略估算（中英混合按经验系数）。 */
+export function estimateTokensFromText(text) {
+  const s = String(text ?? '');
+  if (!s) return 0;
+  let cjk = 0;
+  let ascii = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code > 127) cjk += 1;
+    else ascii += 1;
+  }
+  return Math.max(1, Math.ceil(cjk / 1.5 + ascii / 4));
+}
+
+function estimatePromptTokens(body) {
+  if (!body || typeof body !== 'object') return 0;
+  if (Array.isArray(body.messages)) {
+    let text = '';
+    for (const m of body.messages) {
+      if (typeof m?.content === 'string') text += `${m.content}\n`;
+      else if (Array.isArray(m?.content)) {
+        for (const part of m.content) {
+          if (typeof part?.text === 'string') text += `${part.text}\n`;
+        }
+      }
+    }
+    return estimateTokensFromText(text);
+  }
+  if (typeof body.input === 'string') return estimateTokensFromText(body.input);
+  if (Array.isArray(body.input)) return estimateTokensFromText(body.input.join('\n'));
+  return 0;
+}
+
+function buildUpstreamHeaders(provider, isStream) {
+  const headers = {
+    'content-type': 'application/json',
+    accept: isStream ? 'text/event-stream' : 'application/json',
+  };
+  for (const [k, v] of Object.entries(provider.extraHeaders ?? {})) {
+    headers[k.toLowerCase()] = v;
+  }
+  if (provider.apiKey && !headers.authorization) {
+    headers.authorization = `Bearer ${provider.apiKey}`;
+  }
+  return headers;
+}
+
+function shouldFailoverStatus(status, settings) {
+  if (!settings?.enableFailover) return false;
+  const list = Array.isArray(settings.failoverStatuses) ? settings.failoverStatuses : [408, 429, 500, 502, 503, 504];
+  return list.includes(Number(status));
+}
+
+function extractErrorSnippet(rawText, status) {
+  const s = String(rawText ?? '').trim();
+  if (!s) return `HTTP ${status}`;
+  try {
+    const obj = JSON.parse(s);
+    const msg = obj?.error?.message || obj?.message || obj?.detail;
+    if (typeof msg === 'string' && msg.trim()) return `HTTP ${status}: ${msg.trim().slice(0, 220)}`;
+  } catch {
+    // 非 JSON 错误体
+  }
+  return `HTTP ${status}: ${s.slice(0, 220)}`;
+}
+
+function sendOpenAiError(res, status, message, type = 'modelhub_error', extraHeaders = {}) {
+  if (res.headersSent) return;
+  const payload = JSON.stringify({
+    error: {
+      message,
+      type,
+      code: status,
+    },
+  });
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    ...extraHeaders,
+  });
+  res.end(payload);
+}
+
+/**
+ * 转发 `/v1/chat/completions`（支持非流式 + SSE 流式 + 主备切换 + 实测用量记账）。
+ */
+export async function handleChatCompletions({
+  req,
+  res,
+  body,
+  dataDir,
+  providers,
+  aliases,
+  settings,
+  source,
+  requestContext = null,
+  corsHeaders = {},
+}) {
+  const requestId = `mh_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const startTime = Date.now();
+  const isStream = Boolean(body?.stream);
+  const rawRequestedModel = String(body?.model ?? '').trim();
+
+  // 应用三级绑定（会话 → 工作区 → 客户端）
+  const ctx = requestContext || { clientId: source, workspaceKey: '', sessionKey: '', bypassBinding: false };
+  maybeAutoRegisterContext(dataDir, ctx);
+  const binding = ctx.bypassBinding
+    ? { applied: false, inheritedFrom: 'none', effectiveModel: rawRequestedModel }
+    : resolveEffectiveBinding(loadBindings(dataDir), {
+        clientId: ctx.clientId || source,
+        workspaceKey: ctx.workspaceKey,
+        sessionKey: ctx.sessionKey,
+        requestedModel: rawRequestedModel,
+      });
+  const requestedModel = binding.applied ? binding.effectiveModel : rawRequestedModel;
+  const bindingHeaders = binding.applied
+    ? {
+        'x-modelhub-binding': binding.inheritedFrom,
+        'x-modelhub-effective-model': requestedModel,
+      }
+    : {};
+
+  const route = resolveRoute(requestedModel, providers, aliases);
+  if (!route.ok) {
+    appendLedger(dataDir, {
+      requestId,
+      endpoint: '/v1/chat/completions',
+      source,
+      requestedModel,
+      resolvedVia: route.resolvedVia,
+      stream: isStream,
+      ok: false,
+      status: 404,
+      latencyMs: Date.now() - startTime,
+      error: route.error,
+    });
+    return sendOpenAiError(res, 404, route.error, 'invalid_request_error', {
+      ...corsHeaders,
+      ...bindingHeaders,
+      'x-modelhub-request-id': requestId,
+    });
+  }
+
+  const candidates = settings?.enableFailover === false
+    ? route.candidates.slice(0, 1)
+    : route.candidates;
+
+  let lastFailure = null;
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const cand = candidates[i];
+    const provider = cand.provider;
+    const upstreamModel = cand.model;
+    const isLast = i === candidates.length - 1;
+    const fallbackUsed = i > 0;
+    const attemptStart = Date.now();
+    const timeoutMs = provider.timeoutMs || settings?.defaultTimeoutMs || 90000;
+
+    const upstreamPayload = { ...body, model: upstreamModel };
+    if (
+      isStream
+      && settings?.includeUsageOnStream !== false
+      && provider.includeUsageOnStream !== false
+      && upstreamPayload.stream_options === undefined
+    ) {
+      upstreamPayload.stream_options = { include_usage: true };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error(`上游超时 (${timeoutMs}ms)`)), timeoutMs);
+    const onClientClose = () => {
+      if (!res.writableEnded) controller.abort(new Error('客户端提前断开连接'));
+    };
+    req.on('close', onClientClose);
+
+    try {
+      const upstreamUrl = buildUpstreamUrl(provider.baseUrl, '/chat/completions');
+      const upstreamRes = await fetch(upstreamUrl, {
+        method: 'POST',
+        headers: buildUpstreamHeaders(provider, isStream),
+        body: JSON.stringify(upstreamPayload),
+        signal: controller.signal,
+      });
+
+      if (!upstreamRes.ok) {
+        const errText = await upstreamRes.text().catch(() => '');
+        const errSnippet = extractErrorSnippet(errText, upstreamRes.status);
+        lastFailure = {
+          status: upstreamRes.status,
+          rawText: errText,
+          contentType: upstreamRes.headers.get('content-type') || 'application/json; charset=utf-8',
+          snippet: errSnippet,
+          provider,
+          upstreamModel,
+        };
+        if (!isLast && shouldFailoverStatus(upstreamRes.status, settings)) {
+          continue;
+        }
+        // 不切换或已是最后一个候选，直接返回上游原始错误
+        appendLedger(dataDir, {
+          requestId,
+          endpoint: '/v1/chat/completions',
+          source,
+          requestedModel,
+          resolvedVia: route.resolvedVia,
+          providerId: provider.id,
+          providerName: provider.name,
+          upstreamModel,
+          stream: isStream,
+          ok: false,
+          status: upstreamRes.status,
+          latencyMs: Date.now() - startTime,
+          fallbackUsed,
+          attempts: i + 1,
+          error: errSnippet,
+        });
+        res.writeHead(upstreamRes.status, {
+          'content-type': lastFailure.contentType,
+          ...corsHeaders,
+          'x-modelhub-request-id': requestId,
+          'x-modelhub-provider': provider.id,
+          'x-modelhub-model': upstreamModel,
+          'x-modelhub-fallback': String(fallbackUsed),
+        });
+        res.end(errText || JSON.stringify({ error: { message: errSnippet } }));
+        return;
+      }
+
+      // 上游返回 2xx：区分流式 SSE 与非流式
+      const metaHeaders = {
+        ...corsHeaders,
+        ...bindingHeaders,
+        'x-modelhub-request-id': requestId,
+        'x-modelhub-provider': provider.id,
+        'x-modelhub-model': upstreamModel,
+        'x-modelhub-fallback': String(fallbackUsed),
+      };
+
+      if (isStream) {
+        res.writeHead(upstreamRes.status, {
+          'content-type': upstreamRes.headers.get('content-type') || 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache, no-transform',
+          connection: 'keep-alive',
+          'x-accel-buffering': 'no',
+          ...metaHeaders,
+        });
+
+        let ttftMs = null;
+        let usage = null;
+        let completionText = '';
+        let lineBuffer = '';
+        const decoder = new TextDecoder('utf-8');
+        const reader = upstreamRes.body?.getReader();
+
+        const processSseLine = (line) => {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) return;
+          const dataStr = trimmed.slice(5).trim();
+          if (!dataStr || dataStr === '[DONE]') return;
+          try {
+            const chunk = JSON.parse(dataStr);
+            if (chunk?.usage && typeof chunk.usage === 'object') {
+              usage = chunk.usage;
+            }
+            const choice = chunk?.choices?.[0];
+            const delta = choice?.delta;
+            const piece = String(delta?.content ?? '') + String(delta?.reasoning_content ?? '');
+            if (piece) {
+              if (ttftMs === null) ttftMs = Date.now() - attemptStart;
+              completionText += piece;
+            } else if (delta?.tool_calls && ttftMs === null) {
+              ttftMs = Date.now() - attemptStart;
+            }
+          } catch {
+            // 忽略非 JSON SSE 行
+          }
+        };
+
+        try {
+          if (reader) {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength) {
+                if (!res.writableEnded) {
+                  res.write(Buffer.from(value));
+                }
+                lineBuffer += decoder.decode(value, { stream: true });
+                const parts = lineBuffer.split(/\r?\n/);
+                lineBuffer = parts.pop() ?? '';
+                for (const line of parts) processSseLine(line);
+              }
+            }
+            lineBuffer += decoder.decode();
+            if (lineBuffer) processSseLine(lineBuffer);
+          }
+          if (!res.writableEnded) res.end();
+
+          let promptTokens = 0;
+          let completionTokens = 0;
+          let totalTokens = 0;
+          let usageSource = 'none';
+          if (usage && (usage.prompt_tokens != null || usage.completion_tokens != null || usage.total_tokens != null)) {
+            promptTokens = Number(usage.prompt_tokens) || 0;
+            completionTokens = Number(usage.completion_tokens) || 0;
+            totalTokens = Number(usage.total_tokens) || (promptTokens + completionTokens);
+            usageSource = 'upstream';
+          } else {
+            promptTokens = estimatePromptTokens(body);
+            completionTokens = estimateTokensFromText(completionText);
+            totalTokens = promptTokens + completionTokens;
+            usageSource = totalTokens > 0 ? 'estimated' : 'none';
+          }
+
+          appendLedger(dataDir, {
+            requestId,
+            endpoint: '/v1/chat/completions',
+            source,
+            requestedModel,
+            resolvedVia: route.resolvedVia,
+            providerId: provider.id,
+            providerName: provider.name,
+            upstreamModel,
+            stream: true,
+            ok: true,
+            status: upstreamRes.status,
+            ttftMs,
+            latencyMs: Date.now() - startTime,
+            promptTokens,
+            completionTokens,
+            totalTokens,
+            usageSource,
+            fallbackUsed,
+            attempts: i + 1,
+          });
+          return;
+        } catch (streamErr) {
+          if (!res.writableEnded) res.end();
+          appendLedger(dataDir, {
+            requestId,
+            endpoint: '/v1/chat/completions',
+            source,
+            requestedModel,
+            resolvedVia: route.resolvedVia,
+            providerId: provider.id,
+            providerName: provider.name,
+            upstreamModel,
+            stream: true,
+            ok: false,
+            status: 502,
+            ttftMs,
+            latencyMs: Date.now() - startTime,
+            fallbackUsed,
+            attempts: i + 1,
+            error: `流式传输中断: ${streamErr?.message || String(streamErr)}`,
+          });
+          return;
+        }
+      }
+
+      // 非流式 2xx
+      const rawText = await upstreamRes.text();
+      let promptTokens = 0;
+      let completionTokens = 0;
+      let totalTokens = 0;
+      let usageSource = 'none';
+      try {
+        const parsed = JSON.parse(rawText);
+        if (parsed?.usage && typeof parsed.usage === 'object') {
+          promptTokens = Number(parsed.usage.prompt_tokens) || 0;
+          completionTokens = Number(parsed.usage.completion_tokens) || 0;
+          totalTokens = Number(parsed.usage.total_tokens) || (promptTokens + completionTokens);
+          usageSource = 'upstream';
+        } else {
+          const msg = parsed?.choices?.[0]?.message;
+          const outText = String(msg?.content ?? '') + String(msg?.reasoning_content ?? '');
+          promptTokens = estimatePromptTokens(body);
+          completionTokens = estimateTokensFromText(outText);
+          totalTokens = promptTokens + completionTokens;
+          usageSource = totalTokens > 0 ? 'estimated' : 'none';
+        }
+      } catch {
+        // 原样透传非 JSON
+      }
+
+      appendLedger(dataDir, {
+        requestId,
+        endpoint: '/v1/chat/completions',
+        source,
+        requestedModel,
+        resolvedVia: route.resolvedVia,
+        providerId: provider.id,
+        providerName: provider.name,
+        upstreamModel,
+        stream: false,
+        ok: true,
+        status: upstreamRes.status,
+        ttftMs: null,
+        latencyMs: Date.now() - startTime,
+        promptTokens,
+        completionTokens,
+        totalTokens,
+        usageSource,
+        fallbackUsed,
+        attempts: i + 1,
+      });
+
+      res.writeHead(upstreamRes.status, {
+        'content-type': upstreamRes.headers.get('content-type') || 'application/json; charset=utf-8',
+        ...metaHeaders,
+      });
+      res.end(rawText);
+      return;
+    } catch (err) {
+      const msg = err?.name === 'AbortError'
+        ? (err?.message || `上游请求超时 (${timeoutMs}ms)`)
+        : (err?.cause?.message || err?.message || String(err));
+      lastFailure = {
+        status: 502,
+        snippet: `网络/连接异常: ${msg}`,
+        provider,
+        upstreamModel,
+      };
+      // 如果客户端已断开，不再尝试备选节点
+      if (res.writableEnded || req.destroyed) {
+        appendLedger(dataDir, {
+          requestId,
+          endpoint: '/v1/chat/completions',
+          source,
+          requestedModel,
+          resolvedVia: route.resolvedVia,
+          providerId: provider.id,
+          providerName: provider.name,
+          upstreamModel,
+          stream: isStream,
+          ok: false,
+          status: 499,
+          latencyMs: Date.now() - startTime,
+          fallbackUsed,
+          attempts: i + 1,
+          error: lastFailure.snippet,
+        });
+        return;
+      }
+      if (!isLast && settings?.enableFailover !== false) {
+        continue;
+      }
+      appendLedger(dataDir, {
+        requestId,
+        endpoint: '/v1/chat/completions',
+        source,
+        requestedModel,
+        resolvedVia: route.resolvedVia,
+        providerId: provider.id,
+        providerName: provider.name,
+        upstreamModel,
+        stream: isStream,
+        ok: false,
+        status: 502,
+        latencyMs: Date.now() - startTime,
+        fallbackUsed,
+        attempts: i + 1,
+        error: lastFailure.snippet,
+      });
+      return sendOpenAiError(res, 502, lastFailure.snippet, 'upstream_error', {
+        ...corsHeaders,
+        'x-modelhub-request-id': requestId,
+        'x-modelhub-provider': provider.id,
+        'x-modelhub-model': upstreamModel,
+        'x-modelhub-fallback': String(fallbackUsed),
+      });
+    } finally {
+      clearTimeout(timer);
+      req.off('close', onClientClose);
+    }
+  }
+}
+
+/**
+ * 转发 `/v1/embeddings`（支持别名/主备与用量记账）。
+ */
+export async function handleEmbeddings({
+  req,
+  res,
+  body,
+  dataDir,
+  providers,
+  aliases,
+  settings,
+  source,
+  corsHeaders = {},
+}) {
+  const requestId = `mh_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const startTime = Date.now();
+  const requestedModel = String(body?.model ?? '').trim();
+
+  const route = resolveRoute(requestedModel, providers, aliases);
+  if (!route.ok) {
+    appendLedger(dataDir, {
+      requestId,
+      endpoint: '/v1/embeddings',
+      source,
+      requestedModel,
+      resolvedVia: route.resolvedVia,
+      stream: false,
+      ok: false,
+      status: 404,
+      latencyMs: Date.now() - startTime,
+      error: route.error,
+    });
+    return sendOpenAiError(res, 404, route.error, 'invalid_request_error', {
+      ...corsHeaders,
+      'x-modelhub-request-id': requestId,
+    });
+  }
+
+  const candidates = settings?.enableFailover === false
+    ? route.candidates.slice(0, 1)
+    : route.candidates;
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const { provider, model: upstreamModel } = candidates[i];
+    const isLast = i === candidates.length - 1;
+    const fallbackUsed = i > 0;
+    const timeoutMs = provider.timeoutMs || settings?.defaultTimeoutMs || 90000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error(`上游超时 (${timeoutMs}ms)`)), timeoutMs);
+
+    try {
+      const upstreamUrl = buildUpstreamUrl(provider.baseUrl, '/embeddings');
+      const upstreamRes = await fetch(upstreamUrl, {
+        method: 'POST',
+        headers: buildUpstreamHeaders(provider, false),
+        body: JSON.stringify({ ...body, model: upstreamModel }),
+        signal: controller.signal,
+      });
+
+      const rawText = await upstreamRes.text().catch(() => '');
+      if (!upstreamRes.ok) {
+        const snippet = extractErrorSnippet(rawText, upstreamRes.status);
+        if (!isLast && shouldFailoverStatus(upstreamRes.status, settings)) {
+          continue;
+        }
+        appendLedger(dataDir, {
+          requestId,
+          endpoint: '/v1/embeddings',
+          source,
+          requestedModel,
+          resolvedVia: route.resolvedVia,
+          providerId: provider.id,
+          providerName: provider.name,
+          upstreamModel,
+          stream: false,
+          ok: false,
+          status: upstreamRes.status,
+          latencyMs: Date.now() - startTime,
+          fallbackUsed,
+          attempts: i + 1,
+          error: snippet,
+        });
+        res.writeHead(upstreamRes.status, {
+          'content-type': upstreamRes.headers.get('content-type') || 'application/json; charset=utf-8',
+          ...corsHeaders,
+          'x-modelhub-request-id': requestId,
+          'x-modelhub-provider': provider.id,
+          'x-modelhub-model': upstreamModel,
+        });
+        res.end(rawText || JSON.stringify({ error: { message: snippet } }));
+        return;
+      }
+
+      let promptTokens = 0;
+      let totalTokens = 0;
+      let usageSource = 'none';
+      try {
+        const parsed = JSON.parse(rawText);
+        if (parsed?.usage) {
+          promptTokens = Number(parsed.usage.prompt_tokens) || 0;
+          totalTokens = Number(parsed.usage.total_tokens) || promptTokens;
+          usageSource = 'upstream';
+        }
+      } catch {
+        // ignore
+      }
+
+      appendLedger(dataDir, {
+        requestId,
+        endpoint: '/v1/embeddings',
+        source,
+        requestedModel,
+        resolvedVia: route.resolvedVia,
+        providerId: provider.id,
+        providerName: provider.name,
+        upstreamModel,
+        stream: false,
+        ok: true,
+        status: upstreamRes.status,
+        latencyMs: Date.now() - startTime,
+        promptTokens,
+        completionTokens: 0,
+        totalTokens,
+        usageSource,
+        fallbackUsed,
+        attempts: i + 1,
+      });
+
+      res.writeHead(upstreamRes.status, {
+        'content-type': upstreamRes.headers.get('content-type') || 'application/json; charset=utf-8',
+        ...corsHeaders,
+        'x-modelhub-request-id': requestId,
+        'x-modelhub-provider': provider.id,
+        'x-modelhub-model': upstreamModel,
+        'x-modelhub-fallback': String(fallbackUsed),
+      });
+      res.end(rawText);
+      return;
+    } catch (err) {
+      const msg = err?.cause?.message || err?.message || String(err);
+      if (!isLast && settings?.enableFailover !== false) continue;
+      appendLedger(dataDir, {
+        requestId,
+        endpoint: '/v1/embeddings',
+        source,
+        requestedModel,
+        resolvedVia: route.resolvedVia,
+        providerId: provider.id,
+        providerName: provider.name,
+        upstreamModel,
+        stream: false,
+        ok: false,
+        status: 502,
+        latencyMs: Date.now() - startTime,
+        fallbackUsed,
+        attempts: i + 1,
+        error: `网络/连接异常: ${msg}`,
+      });
+      return sendOpenAiError(res, 502, `网络/连接异常: ${msg}`, 'upstream_error', {
+        ...corsHeaders,
+        'x-modelhub-request-id': requestId,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}

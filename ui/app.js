@@ -1,0 +1,1579 @@
+// modelhub/ui/app.js —— 本地可视化管理界面逻辑（零依赖原生 ESM）
+
+const state = {
+  health: null,
+  providers: [],
+  aliases: [],
+  settings: null,
+  catalog: null,
+  quickStats: null,
+  probeCache: {}, // providerId -> probeResult
+  aliasTestCache: {}, // aliasId -> testResult
+  editingProviderId: null,
+  editingAliasId: null,
+  aliasDraftTargets: [],
+  dshScan: null,
+  dshSelected: new Set(),
+  bindings: { clients: [] },
+  selectedClientId: '',
+  selectedWorkspaceKey: '',
+};
+
+const TEMPLATES = {
+  deepseek: {
+    id: 'deepseek-official',
+    name: 'DeepSeek 官方',
+    baseUrl: 'https://api.deepseek.com/v1',
+    models: ['deepseek-chat', 'deepseek-reasoner'],
+    note: '官方 OpenAI 兼容端点',
+  },
+  glm: {
+    id: 'glm-compat',
+    name: 'GLM 智谱（OpenAI 兼容）',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    models: ['glm-4-flash', 'glm-4-plus', 'glm-4.5'],
+    note: '智谱开放平台 OpenAI 兼容接口',
+  },
+  gemini: {
+    id: 'gemini-compat',
+    name: 'Gemini（OpenAI 兼容）',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    models: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    note: 'Gemini OpenAI 兼容端点或中转',
+  },
+  ollama: {
+    id: 'ollama-local',
+    name: '本机 Ollama',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    apiKey: 'ollama',
+    models: ['qwen2.5:7b'],
+    note: '本地模型服务，无需真实 Key',
+  },
+};
+
+const $ = (sel) => document.querySelector(sel);
+
+function escapeHtml(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function fmtNum(n) {
+  return Number(n || 0).toLocaleString('zh-CN');
+}
+
+function fmtMs(ms) {
+  if (ms == null || !Number.isFinite(Number(ms))) return '-';
+  const v = Number(ms);
+  return v >= 1000 ? `${(v / 1000).toFixed(2)}s` : `${Math.round(v)}ms`;
+}
+
+function toast(msg, type = 'info') {
+  const wrap = $('#toast-container');
+  const el = document.createElement('div');
+  el.className = `toast ${type === 'ok' ? 'ok' : type === 'err' ? 'err' : ''}`;
+  el.textContent = msg;
+  wrap.appendChild(el);
+  setTimeout(() => el.remove(), 3400);
+}
+
+async function copyText(text, label = '已复制') {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(label, 'ok');
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    toast(label, 'ok');
+  }
+}
+
+async function api(path, opts = {}) {
+  const init = {
+    method: opts.method || 'GET',
+    headers: { 'content-type': 'application/json' },
+  };
+  if (opts.body !== undefined) {
+    init.body = JSON.stringify(opts.body);
+  }
+  const res = await fetch(path, init);
+  const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `请求失败 (${res.status})`);
+  }
+  return data;
+}
+
+// ==================== 全局状态加载 ====================
+async function refreshAll() {
+  try {
+    const data = await api('/api/state');
+    state.health = data.health;
+    state.providers = data.providers || [];
+    state.aliases = data.aliases || [];
+    state.settings = data.settings || {};
+    state.catalog = data.catalog || {};
+    state.bindings = data.bindings || { clients: [] };
+    state.quickStats = data.quickStats || {};
+
+    $('#gateway-url').textContent = state.health.gatewayUrl;
+    $('#health-badge').textContent = `● 运行中 · v${state.health.version}`;
+    $('#stat-ready-aliases').textContent = `${state.catalog.readyAliasCount ?? 0} / ${state.aliases.length}`;
+    $('#stat-today-req').textContent = fmtNum(state.quickStats?.today?.requests ?? 0);
+    $('#stat-today-tok').textContent = fmtNum(state.quickStats?.today?.totalTokens ?? 0);
+
+    renderProviders();
+    renderAliases();
+    renderBindings();
+    renderConnect();
+    renderSettings();
+    populateLedgerFilters();
+  } catch (err) {
+    $('#health-badge').textContent = '● 离线';
+    $('#health-badge').className = 'badge badge-danger';
+    toast(`加载状态失败：${err.message}`, 'err');
+  }
+}
+
+// ==================== TAB 1: 供应商渲染与操作 ====================
+function renderProviders() {
+  const grid = $('#providers-grid');
+  if (!state.providers.length) {
+    grid.innerHTML = '<div class="card empty-state">还没有任何供应商，点击右上角「+ 新增供应商」开始配置。</div>';
+    return;
+  }
+
+  grid.innerHTML = state.providers.map((p) => {
+    const probe = state.probeCache[p.id];
+    const probeHtml = probe
+      ? `<div class="probe-result ${probe.ok ? 'ok' : 'err'}">
+          ${probe.ok
+            ? `✓ 连通正常（${escapeHtml(probe.mode)} · ${fmtMs(probe.latencyMs)}${probe.models?.length ? ` · 发现 ${probe.models.length} 个模型` : ''}）`
+            : `✕ 测速失败（${fmtMs(probe.latencyMs)}）：${escapeHtml(probe.error)}`}
+        </div>`
+      : '';
+
+    const modelsHtml = p.models?.length
+      ? p.models.slice(0, 8).map((m) => `<span class="model-tag">${escapeHtml(m)}</span>`).join('')
+        + (p.models.length > 8 ? `<span class="model-tag">+${p.models.length - 8}</span>` : '')
+      : '<span class="muted small">暂未登记模型，可点「同步模型」自动拉取</span>';
+
+    return `
+      <div class="card provider-card ${p.enabled ? '' : 'disabled'}" data-id="${escapeHtml(p.id)}">
+        <div class="card-title-row">
+          <div>
+            <h3>${escapeHtml(p.name)}</h3>
+            <div class="muted small"><code>${escapeHtml(p.id)}</code></div>
+          </div>
+          <label class="check-inline" title="启用或停用该供应商">
+            <input type="checkbox" class="prov-toggle" data-id="${escapeHtml(p.id)}" ${p.enabled ? 'checked' : ''} />
+            <span class="badge ${p.enabled ? 'badge-ok' : 'badge-muted'}">${p.enabled ? '已启用' : '已停用'}</span>
+          </label>
+        </div>
+
+        <div class="provider-meta">
+          <div class="meta-line">
+            <span class="meta-k">Base URL</span>
+            <span class="mono-inline">${escapeHtml(p.baseUrl)}</span>
+          </div>
+          <div class="meta-line">
+            <span class="meta-k">API Key</span>
+            ${p.hasKey
+              ? `<span class="badge badge-primary">已配置 · ${escapeHtml(p.apiKeyMasked)}</span>`
+              : `<span class="badge badge-warn">未填写密钥</span>`}
+          </div>
+          ${p.note ? `<div class="meta-line"><span class="meta-k">备注</span><span class="muted">${escapeHtml(p.note)}</span></div>` : ''}
+        </div>
+
+        <div class="model-tags">${modelsHtml}</div>
+        ${probeHtml}
+
+        <div class="card-footer">
+          <button class="btn btn-secondary btn-sm prov-probe-btn" data-id="${escapeHtml(p.id)}" type="button">⚡ 测速</button>
+          <button class="btn btn-secondary btn-sm prov-sync-btn" data-id="${escapeHtml(p.id)}" type="button">🔄 同步模型</button>
+          <button class="btn btn-secondary btn-sm prov-edit-btn" data-id="${escapeHtml(p.id)}" type="button">✏️ 编辑</button>
+          <div class="spacer"></div>
+          <button class="btn btn-danger-outline btn-sm prov-del-btn" data-id="${escapeHtml(p.id)}" type="button">删除</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  grid.querySelectorAll('.prov-toggle').forEach((el) => {
+    el.addEventListener('change', async (e) => {
+      const id = e.target.dataset.id;
+      const prov = state.providers.find((x) => x.id === id);
+      if (!prov) return;
+      try {
+        await api('/api/providers', {
+          method: 'POST',
+          body: { id: prov.id, baseUrl: prov.baseUrl, enabled: e.target.checked },
+        });
+        toast(`${prov.name} 已${e.target.checked ? '启用' : '停用'}`, 'ok');
+        await refreshAll();
+      } catch (err) {
+        toast(err.message, 'err');
+        await refreshAll();
+      }
+    });
+  });
+
+  grid.querySelectorAll('.prov-probe-btn').forEach((btn) => {
+    btn.addEventListener('click', () => runProviderProbe(btn.dataset.id, false, btn));
+  });
+
+  grid.querySelectorAll('.prov-sync-btn').forEach((btn) => {
+    btn.addEventListener('click', () => runProviderProbe(btn.dataset.id, true, btn));
+  });
+
+  grid.querySelectorAll('.prov-edit-btn').forEach((btn) => {
+    btn.addEventListener('click', () => openProviderModal(btn.dataset.id));
+  });
+
+  grid.querySelectorAll('.prov-del-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.id;
+      if (!confirm(`确定删除供应商 "${id}" 吗？（已保存的本地密钥也将一并移除）`)) return;
+      try {
+        await api(`/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        toast(`已删除供应商 ${id}`, 'ok');
+        await refreshAll();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+  });
+}
+
+async function runProviderProbe(id, saveModels, btn) {
+  const oldText = btn?.textContent;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '测速中...';
+  }
+  try {
+    const res = await api(`/api/providers/${encodeURIComponent(id)}/probe`, {
+      method: 'POST',
+      body: { mode: saveModels ? 'models' : 'auto', saveModels },
+    });
+    state.probeCache[id] = res.probe;
+    if (res.probe.ok) {
+      toast(
+        saveModels
+          ? `已同步 ${res.probe.models?.length || 0} 个模型（${fmtMs(res.probe.latencyMs)}）`
+          : `测速连通成功（${fmtMs(res.probe.latencyMs)}）`,
+        'ok',
+      );
+    } else {
+      toast(`测速失败：${res.probe.error}`, 'err');
+    }
+    await refreshAll();
+  } catch (err) {
+    toast(err.message, 'err');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  }
+}
+
+function openProviderModal(id = null) {
+  const existing = id ? state.providers.find((x) => x.id === id) : null;
+  state.editingProviderId = existing ? existing.id : null;
+
+  $('#provider-modal-title').textContent = existing ? `编辑供应商 · ${existing.name}` : '新增供应商';
+  $('#provider-templates').classList.toggle('hidden', Boolean(existing));
+  $('#pf-id').value = existing?.id || '';
+  $('#pf-id').readOnly = Boolean(existing);
+  $('#pf-name').value = existing?.name || '';
+  $('#pf-baseUrl').value = existing?.baseUrl || '';
+  $('#pf-apiKey').value = '';
+  $('#pf-clearKey').checked = false;
+  $('#pf-clear-key-wrap').classList.toggle('hidden', !existing?.hasKey);
+  $('#pf-key-hint').textContent = existing?.hasKey
+    ? `（当前已保存：${existing.apiKeyMasked}，留空不覆盖）`
+    : '（输入后仅本地落盘，永不明文回显）';
+  $('#pf-models').value = (existing?.models || []).join('\n');
+  $('#pf-timeoutMs').value = existing?.timeoutMs || 90000;
+  $('#pf-note').value = existing?.note || '';
+  $('#pf-extraHeaders').value = existing?.extraHeaders && Object.keys(existing.extraHeaders).length
+    ? JSON.stringify(existing.extraHeaders)
+    : '{}';
+  $('#pf-enabled').checked = existing ? existing.enabled : true;
+  $('#pf-includeUsage').checked = existing ? existing.includeUsageOnStream !== false : true;
+  $('#pf-probe-output').classList.add('hidden');
+  $('#pf-probe-output').textContent = '';
+
+  $('#provider-modal').classList.remove('hidden');
+}
+
+function closeProviderModal() {
+  $('#provider-modal').classList.add('hidden');
+}
+
+// ==================== 从 DSH 一键扫描与导入 ====================
+function updateDshSelectedHint() {
+  const count = state.dshSelected.size;
+  $('#dsh-selected-hint').textContent = `已选 ${count} 项`;
+  const btn = $('#dsh-apply-btn');
+  btn.disabled = count === 0;
+  btn.textContent = count > 0 ? `一键导入所选（${count} 项）` : '一键导入所选';
+}
+
+function renderDshScanItems() {
+  const listEl = $('#dsh-items-list');
+  const items = state.dshScan?.items || [];
+  if (!items.length) {
+    listEl.innerHTML = '<div class="empty-state">未在所选 Profile 中扫描到模型供应商配置。</div>';
+    updateDshSelectedHint();
+    return;
+  }
+
+  listEl.innerHTML = items.map((it) => {
+    const checked = state.dshSelected.has(it.id);
+    const profilesBadge = (it.fromProfiles || []).map((p) => `<span class="badge badge-muted">${escapeHtml(p)}</span>`).join('');
+    const keyBadge = it.hasKey
+      ? `<span class="badge badge-ok">已匹配密钥 · ${escapeHtml(it.apiKeyMasked)}</span>`
+      : `<span class="badge badge-warn">未找到密钥${it.apiKeyEnv ? ` (${escapeHtml(it.apiKeyEnv)})` : ''}</span>`;
+    const existBadge = it.existsInModelHub
+      ? '<span class="badge badge-primary">本地已存在</span>'
+      : '<span class="badge badge-muted">新增</span>';
+    const preview = (it.modelsPreview || []).join(', ')
+      + (it.modelsCount > (it.modelsPreview || []).length ? ` 等共 ${it.modelsCount} 个` : '');
+
+    return `
+      <label class="dsh-item">
+        <input type="checkbox" class="dsh-item-chk" data-id="${escapeHtml(it.id)}" ${checked ? 'checked' : ''} />
+        <div class="dsh-item-body">
+          <div class="dsh-item-head">
+            <strong>${escapeHtml(it.name)}</strong>
+            <code>${escapeHtml(it.id)}</code>
+            ${existBadge}
+            ${keyBadge}
+            ${profilesBadge}
+          </div>
+          <div class="dsh-item-sub">
+            <span class="mono-inline">${escapeHtml(it.baseUrl)}</span>
+            ${it.modelsCount ? ` · 模型 (${it.modelsCount})：${escapeHtml(preview)}` : ' · 未登记模型'}
+          </div>
+        </div>
+      </label>
+    `;
+  }).join('');
+
+  listEl.querySelectorAll('.dsh-item-chk').forEach((chk) => {
+    chk.addEventListener('change', () => {
+      const id = chk.dataset.id;
+      if (chk.checked) state.dshSelected.add(id);
+      else state.dshSelected.delete(id);
+      updateDshSelectedHint();
+    });
+  });
+  updateDshSelectedHint();
+}
+
+async function runDshScan(preserveProfile = true) {
+  const listEl = $('#dsh-items-list');
+  const sumEl = $('#dsh-summary');
+  listEl.innerHTML = '<div class="empty-state">正在扫描本机 DSH 配置...</div>';
+  sumEl.classList.add('hidden');
+  try {
+    const dshDir = $('#dsh-dir-input').value.trim();
+    const profile = preserveProfile ? ($('#dsh-profile-select').value || '__all__') : '__all__';
+    const data = await api('/api/import/dsh/scan', {
+      method: 'POST',
+      body: { dshDir: dshDir || undefined, profile },
+    });
+    state.dshScan = data;
+    if (!$('#dsh-dir-input').value.trim() && data.dshDir) {
+      $('#dsh-dir-input').value = data.dshDir;
+    }
+
+    const sel = $('#dsh-profile-select');
+    const curVal = data.selectedProfile || '__all__';
+    sel.innerHTML = '<option value="__all__">合并全部 Profile</option>'
+      + (data.profiles || []).map((p) => `<option value="${escapeHtml(p)}">仅 Profile: ${escapeHtml(p)}</option>`).join('');
+    sel.value = curVal;
+
+    const withKey = (data.items || []).filter((x) => x.hasKey);
+    // 默认勾选所有已匹配密钥的项
+    state.dshSelected = new Set(withKey.map((x) => x.id));
+
+    sumEl.classList.remove('hidden');
+    sumEl.innerHTML = `扫描目录：<code>${escapeHtml(data.dshDir)}</code> · 凭据库：<strong>${data.credentialsFound ? `已读取 (${data.credentialsCount} 条 refs)` : '未找到 .credentials.yaml'}</strong> · 发现 <strong>${data.items.length}</strong> 个供应商（其中 <strong>${withKey.length}</strong> 个已自动匹配密钥）`;
+    renderDshScanItems();
+  } catch (err) {
+    state.dshScan = null;
+    state.dshSelected = new Set();
+    listEl.innerHTML = `<div class="empty-state" style="color:var(--danger)">扫描失败：${escapeHtml(err.message)}</div>`;
+    updateDshSelectedHint();
+  }
+}
+
+function openDshModal() {
+  $('#dsh-modal').classList.remove('hidden');
+  runDshScan(false);
+}
+
+function closeDshModal() {
+  $('#dsh-modal').classList.add('hidden');
+}
+
+// ==================== TAB 2: 逻辑别名与主备 ====================
+function renderAliases() {
+  const wrap = $('#aliases-list');
+  if (!state.aliases.length) {
+    wrap.innerHTML = '<div class="card empty-state">还没有配置逻辑别名，点击「+ 新增逻辑别名」创建。</div>';
+    return;
+  }
+
+  const provMap = new Map(state.providers.map((p) => [p.id, p]));
+  const catMap = new Map((state.catalog?.aliases || []).map((a) => [a.id, a]));
+
+  wrap.innerHTML = state.aliases.map((a) => {
+    const cat = catMap.get(a.id);
+    const testRes = state.aliasTestCache[a.id];
+
+    const nodesHtml = (a.targets || []).map((t, idx) => {
+      const p = provMap.get(t.providerId);
+      const ready = Boolean(t.enabled !== false && p && p.enabled !== false && p.baseUrl);
+      const roleLabel = idx === 0 ? '主' : `备${idx}`;
+      const reason = !t.enabled ? '节点停用' : !p ? '供应商不存在' : !p.enabled ? '供应商未启用' : '';
+      return `
+        ${idx > 0 ? '<span class="chain-arrow">→</span>' : ''}
+        <div class="chain-node ${ready ? 'ready' : 'unready'}" title="${escapeHtml(reason || '就绪')}">
+          <span class="badge ${idx === 0 ? 'badge-primary' : 'badge-muted'}">${roleLabel}</span>
+          <strong>${escapeHtml(p?.name || t.providerId)}</strong>
+          <code>${escapeHtml(t.model)}</code>
+          ${reason ? `<span class="muted small">(${escapeHtml(reason)})</span>` : ''}
+        </div>
+      `;
+    }).join('');
+
+    const testHtml = testRes
+      ? `<div class="probe-result ${testRes.ok ? 'ok' : 'err'}">
+          ${testRes.ok
+            ? `✓ 路由实测通过：命中 <strong>${escapeHtml(testRes.usedProvider)}/${escapeHtml(testRes.usedModel)}</strong>${testRes.fallbackUsed ? '（已触发主备切换）' : ''} · ${fmtMs(testRes.latencyMs)}${testRes.replyPreview ? ` · 回复: "${escapeHtml(testRes.replyPreview)}"` : ''}`
+            : `✕ 实测失败：${escapeHtml(testRes.error)}`}
+        </div>`
+      : '';
+
+    return `
+      <div class="card">
+        <div class="card-title-row">
+          <div>
+            <h3><code>${escapeHtml(a.id)}</code> · ${escapeHtml(a.name)}</h3>
+            <div class="muted small">${escapeHtml(a.description || '无描述')}</div>
+          </div>
+          <div class="panel-actions">
+            ${cat?.ready
+              ? `<span class="badge badge-ok">● 就绪（${cat.activeTargets.length} 条可用路线）</span>`
+              : `<span class="badge badge-warn">▲ 暂无可用上游</span>`}
+            <button class="btn btn-secondary btn-sm alias-test-btn" data-id="${escapeHtml(a.id)}" type="button">🧪 实测链路</button>
+            <button class="btn btn-secondary btn-sm alias-edit-btn" data-id="${escapeHtml(a.id)}" type="button">✏️ 编辑主备</button>
+            <button class="btn btn-danger-outline btn-sm alias-del-btn" data-id="${escapeHtml(a.id)}" type="button">删除</button>
+          </div>
+        </div>
+        <div class="chain-flow">${nodesHtml || '<span class="muted small">未配置目标</span>'}</div>
+        ${testHtml}
+      </div>
+    `;
+  }).join('');
+
+  wrap.querySelectorAll('.alias-edit-btn').forEach((btn) => {
+    btn.addEventListener('click', () => openAliasModal(btn.dataset.id));
+  });
+
+  wrap.querySelectorAll('.alias-del-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.id;
+      if (!confirm(`确定删除逻辑别名 "${id}" 吗？`)) return;
+      try {
+        await api(`/api/aliases/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        toast(`已删除别名 ${id}`, 'ok');
+        await refreshAll();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+  });
+
+  wrap.querySelectorAll('.alias-test-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.id;
+      const old = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '实测中...';
+      try {
+        const res = await fetch(`/api/aliases/${encodeURIComponent(id)}/test`, { method: 'POST' });
+        const data = await res.json();
+        state.aliasTestCache[id] = data;
+        toast(data.ok ? `别名 ${id} 实测成功` : `别名 ${id} 实测失败：${data.error}`, data.ok ? 'ok' : 'err');
+        await refreshAll();
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = old;
+      }
+    });
+  });
+}
+
+function openAliasModal(id = null) {
+  const existing = id ? state.aliases.find((x) => x.id === id) : null;
+  state.editingAliasId = existing ? existing.id : null;
+  $('#alias-modal-title').textContent = existing ? `编辑逻辑别名 · ${existing.id}` : '新增逻辑别名';
+  $('#af-id').value = existing?.id || '';
+  $('#af-id').readOnly = Boolean(existing);
+  $('#af-name').value = existing?.name || '';
+  $('#af-description').value = existing?.description || '';
+  $('#af-enabled').checked = existing ? existing.enabled !== false : true;
+
+  const firstProv = state.providers[0];
+  state.aliasDraftTargets = existing?.targets?.length
+    ? existing.targets.map((t) => ({ ...t }))
+    : [{ providerId: firstProv?.id || '', model: firstProv?.models?.[0] || '', enabled: true }];
+
+  renderAliasTargetsEditor();
+  $('#alias-modal').classList.remove('hidden');
+}
+
+function renderAliasTargetsEditor() {
+  const container = $('#af-targets-list');
+  const provOptions = state.providers
+    .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.id)})</option>`)
+    .join('');
+
+  container.innerHTML = state.aliasDraftTargets.map((t, idx) => {
+    const prov = state.providers.find((p) => p.id === t.providerId);
+    const listId = `model-datalist-${idx}`;
+    const datalistOpts = (prov?.models || []).map((m) => `<option value="${escapeHtml(m)}"></option>`).join('');
+    return `
+      <div class="target-row" data-idx="${idx}">
+        <span class="badge ${idx === 0 ? 'badge-primary' : 'badge-muted'}">${idx === 0 ? '主路线' : `备选 ${idx}`}</span>
+        <select class="input t-prov" data-idx="${idx}">${provOptions}</select>
+        <div>
+          <input type="text" class="input t-model" data-idx="${idx}" list="${listId}" value="${escapeHtml(t.model)}" placeholder="真实模型名，如 deepseek-chat" />
+          <datalist id="${listId}">${datalistOpts}</datalist>
+        </div>
+        <div class="target-row-ops">
+          <label class="check-inline" title="启用该节点"><input type="checkbox" class="t-enabled" data-idx="${idx}" ${t.enabled !== false ? 'checked' : ''} /></label>
+          <button type="button" class="icon-btn t-up" data-idx="${idx}" ${idx === 0 ? 'disabled' : ''} title="上移提高优先级">↑</button>
+          <button type="button" class="icon-btn t-down" data-idx="${idx}" ${idx === state.aliasDraftTargets.length - 1 ? 'disabled' : ''} title="下移">↓</button>
+          <button type="button" class="icon-btn t-del" data-idx="${idx}" title="移除">✕</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  container.querySelectorAll('.t-prov').forEach((sel) => {
+    const idx = Number(sel.dataset.idx);
+    sel.value = state.aliasDraftTargets[idx].providerId;
+    sel.addEventListener('change', () => {
+      state.aliasDraftTargets[idx].providerId = sel.value;
+      const p = state.providers.find((x) => x.id === sel.value);
+      if (p?.models?.length && !p.models.includes(state.aliasDraftTargets[idx].model)) {
+        state.aliasDraftTargets[idx].model = p.models[0];
+      }
+      renderAliasTargetsEditor();
+    });
+  });
+
+  container.querySelectorAll('.t-model').forEach((inp) => {
+    inp.addEventListener('input', () => {
+      state.aliasDraftTargets[Number(inp.dataset.idx)].model = inp.value;
+    });
+  });
+
+  container.querySelectorAll('.t-enabled').forEach((chk) => {
+    chk.addEventListener('change', () => {
+      state.aliasDraftTargets[Number(chk.dataset.idx)].enabled = chk.checked;
+    });
+  });
+
+  container.querySelectorAll('.t-up').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.idx);
+      if (idx <= 0) return;
+      [state.aliasDraftTargets[idx - 1], state.aliasDraftTargets[idx]] = [state.aliasDraftTargets[idx], state.aliasDraftTargets[idx - 1]];
+      renderAliasTargetsEditor();
+    });
+  });
+
+  container.querySelectorAll('.t-down').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.idx);
+      if (idx >= state.aliasDraftTargets.length - 1) return;
+      [state.aliasDraftTargets[idx + 1], state.aliasDraftTargets[idx]] = [state.aliasDraftTargets[idx], state.aliasDraftTargets[idx + 1]];
+      renderAliasTargetsEditor();
+    });
+  });
+
+  container.querySelectorAll('.t-del').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.aliasDraftTargets.splice(Number(btn.dataset.idx), 1);
+      renderAliasTargetsEditor();
+    });
+  });
+}
+
+// ==================== TAB 2.5: 客户端 → 工作区 → 会话 三级默认模型 ====================
+function buildModelSelectOptions(selectedVal, emptyLabel) {
+  const aliases = (state.aliases || []).filter((a) => a.enabled !== false);
+  const enabledProviders = (state.providers || []).filter((p) => p.enabled !== false);
+  const allValues = new Set();
+
+  let html = `<option value="">${escapeHtml(emptyLabel)}</option>`;
+  if (aliases.length) {
+    html += '<optgroup label="逻辑别名（推荐，支持主备切换）">';
+    for (const a of aliases) {
+      allValues.add(a.id);
+      html += `<option value="${escapeHtml(a.id)}" ${selectedVal === a.id ? 'selected' : ''}>${escapeHtml(a.id)} · ${escapeHtml(a.name)}</option>`;
+    }
+    html += '</optgroup>';
+  }
+  for (const p of enabledProviders) {
+    if (!p.models?.length) continue;
+    html += `<optgroup label="${escapeHtml(p.name)} (${escapeHtml(p.id)})">`;
+    for (const m of p.models) {
+      const val = `${p.id}/${m}`;
+      allValues.add(val);
+      html += `<option value="${escapeHtml(val)}" ${selectedVal === val ? 'selected' : ''}>${escapeHtml(val)}</option>`;
+    }
+    html += '</optgroup>';
+  }
+  if (selectedVal && !allValues.has(selectedVal)) {
+    html += `<optgroup label="当前已绑定"><option value="${escapeHtml(selectedVal)}" selected>${escapeHtml(selectedVal)}</option></optgroup>`;
+  }
+  return html;
+}
+
+function inheritBadgeHtml(inheritedFrom, effectiveModel) {
+  if (!effectiveModel) return '<span class="badge badge-muted">沿用请求原模型</span>';
+  if (inheritedFrom === 'session') return `<span class="badge badge-primary">会话指定 · ${escapeHtml(effectiveModel)}</span>`;
+  if (inheritedFrom === 'workspace') return `<span class="badge badge-ok">继承工作区 · ${escapeHtml(effectiveModel)}</span>`;
+  if (inheritedFrom === 'client') return `<span class="badge badge-warn">继承客户端 · ${escapeHtml(effectiveModel)}</span>`;
+  return `<span class="badge badge-muted">${escapeHtml(effectiveModel)}</span>`;
+}
+
+function renderBindings() {
+  const clients = state.bindings?.clients || [];
+  $('#bind-client-count').textContent = `${clients.length} 个客户端`;
+
+  if (!state.selectedClientId || !clients.some((c) => c.id === state.selectedClientId)) {
+    state.selectedClientId = clients[0]?.id || '';
+  }
+
+  const cListEl = $('#bind-clients-list');
+  if (!clients.length) {
+    cListEl.innerHTML = '<div class="empty-state">暂无客户端，点右上角「+ 新增」或点击「扫描本机 DSH / fishmem 会话」。</div>';
+  } else {
+    cListEl.innerHTML = clients.map((c) => {
+      const selected = c.id === state.selectedClientId;
+      return `
+        <div class="cascade-item ${selected ? 'selected' : ''}" data-client-id="${escapeHtml(c.id)}">
+          <div class="cascade-item-top">
+            <span class="cascade-item-title">${escapeHtml(c.name)}</span>
+            <span class="badge badge-muted">${c.workspaceCount} 工作区 · ${c.sessionCount} 会话</span>
+          </div>
+          <div class="cascade-item-path">id: ${escapeHtml(c.id)}</div>
+          <div class="cascade-item-ctrl">
+            <select class="select cascade-select bind-client-model" data-client-id="${escapeHtml(c.id)}" title="设置该客户端默认模型">
+              ${buildModelSelectOptions(c.defaultModel, '不覆盖（沿用请求原模型）')}
+            </select>
+            <select class="select bind-client-mode" data-client-id="${escapeHtml(c.id)}" style="min-width:94px;padding:5px 6px;font-size:11px;" title="何时生效">
+              <option value="when-set" ${c.overrideMode !== 'auto-only' ? 'selected' : ''}>配置即生效</option>
+              <option value="auto-only" ${c.overrideMode === 'auto-only' ? 'selected' : ''}>仅 auto 生效</option>
+            </select>
+            <button type="button" class="icon-btn bind-del-client" data-client-id="${escapeHtml(c.id)}" title="删除客户端">✕</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    cListEl.querySelectorAll('.cascade-item').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        if (e.target.closest('select, button')) return;
+        state.selectedClientId = el.dataset.clientId;
+        state.selectedWorkspaceKey = '';
+        renderBindings();
+      });
+    });
+    cListEl.querySelectorAll('.bind-client-model').forEach((sel) => {
+      sel.addEventListener('change', async () => {
+        try {
+          const res = await api('/api/bindings/clients', {
+            method: 'POST',
+            body: { id: sel.dataset.clientId, defaultModel: sel.value },
+          });
+          state.bindings = res.bindings;
+          toast('客户端默认模型已更新', 'ok');
+          renderBindings();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+    });
+    cListEl.querySelectorAll('.bind-client-mode').forEach((sel) => {
+      sel.addEventListener('change', async () => {
+        try {
+          const res = await api('/api/bindings/clients', {
+            method: 'POST',
+            body: { id: sel.dataset.clientId, overrideMode: sel.value },
+          });
+          state.bindings = res.bindings;
+          toast('客户端生效策略已更新', 'ok');
+          renderBindings();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+    });
+    cListEl.querySelectorAll('.bind-del-client').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const cid = btn.dataset.clientId;
+        if (!confirm(`确定删除客户端 "${cid}" 及其下的工作区与会话绑定吗？`)) return;
+        try {
+          const res = await api(`/api/bindings/clients/${encodeURIComponent(cid)}`, { method: 'DELETE' });
+          state.bindings = res.bindings;
+          toast(`已删除客户端 ${cid}`, 'ok');
+          renderBindings();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+    });
+  }
+
+  // 第 2 栏：工作区
+  const activeClient = clients.find((c) => c.id === state.selectedClientId) || null;
+  const wsSearch = ($('#bind-ws-search')?.value || '').trim().toLowerCase();
+  const wsAll = activeClient?.workspaces || [];
+  const wsFiltered = wsSearch
+    ? wsAll.filter((w) => w.name.toLowerCase().includes(wsSearch) || w.key.toLowerCase().includes(wsSearch))
+    : wsAll;
+
+  $('#bind-ws-subtitle').textContent = activeClient
+    ? `${activeClient.name} · 共 ${wsAll.length} 个工作区`
+    : '请先选择客户端';
+
+  if (
+    !state.selectedWorkspaceKey
+    || !wsAll.some((w) => w.key.toLowerCase() === state.selectedWorkspaceKey.toLowerCase())
+  ) {
+    state.selectedWorkspaceKey = wsFiltered[0]?.key || wsAll[0]?.key || '';
+  }
+
+  const wsListEl = $('#bind-workspaces-list');
+  if (!activeClient) {
+    wsListEl.innerHTML = '<div class="empty-state">请先在左侧选择客户端</div>';
+  } else if (!wsFiltered.length) {
+    wsListEl.innerHTML = '<div class="empty-state">暂无工作区。点击上方「🔄 扫描本机 DSH / fishmem 会话」或右上角「+ 新增」。</div>';
+  } else {
+    const clientDefaultLabel = activeClient.defaultModel
+      ? `继承客户端（${activeClient.defaultModel}）`
+      : '继承客户端（未指定）';
+
+    wsListEl.innerHTML = wsFiltered.map((w) => {
+      const selected = w.key.toLowerCase() === state.selectedWorkspaceKey.toLowerCase();
+      return `
+        <div class="cascade-item ${selected ? 'selected' : ''}" data-ws-key="${escapeHtml(w.key)}">
+          <div class="cascade-item-top">
+            <span class="cascade-item-title" title="${escapeHtml(w.key)}">${escapeHtml(w.name)}</span>
+            <span class="badge badge-muted">${w.sessionCount} 会话</span>
+          </div>
+          <div class="cascade-item-path">${escapeHtml(w.key)}</div>
+          <div class="cascade-item-ctrl">
+            <select class="select cascade-select bind-ws-model" data-ws-key="${escapeHtml(w.key)}" title="设置该工作区默认模型">
+              ${buildModelSelectOptions(w.defaultModel, clientDefaultLabel)}
+            </select>
+            <button type="button" class="icon-btn bind-del-ws" data-ws-key="${escapeHtml(w.key)}" title="删除工作区">✕</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    wsListEl.querySelectorAll('.cascade-item').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        if (e.target.closest('select, button')) return;
+        state.selectedWorkspaceKey = el.dataset.wsKey;
+        renderBindings();
+      });
+    });
+    wsListEl.querySelectorAll('.bind-ws-model').forEach((sel) => {
+      sel.addEventListener('change', async () => {
+        try {
+          const res = await api('/api/bindings/workspaces', {
+            method: 'POST',
+            body: {
+              clientId: activeClient.id,
+              key: sel.dataset.wsKey,
+              defaultModel: sel.value,
+            },
+          });
+          state.bindings = res.bindings;
+          toast('工作区默认模型已更新，未单独指定的会话已自动跟随', 'ok');
+          renderBindings();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+    });
+    wsListEl.querySelectorAll('.bind-del-ws').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const key = btn.dataset.wsKey;
+        if (!confirm(`确定移除工作区 "${key}" 及其下会话绑定吗？（不会删除本地真实文件）`)) return;
+        try {
+          const res = await api('/api/bindings/workspaces', {
+            method: 'DELETE',
+            body: { clientId: activeClient.id, key },
+          });
+          state.bindings = res.bindings;
+          toast('已移除工作区绑定', 'ok');
+          renderBindings();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+    });
+  }
+
+  // 第 3 栏：会话
+  const activeWs = wsAll.find((w) => w.key.toLowerCase() === state.selectedWorkspaceKey.toLowerCase()) || null;
+  const sessSearch = ($('#bind-sess-search')?.value || '').trim().toLowerCase();
+  const sessAll = activeWs?.sessions || [];
+  const sessFiltered = sessSearch
+    ? sessAll.filter((s) => s.title.toLowerCase().includes(sessSearch) || s.sessionKey.toLowerCase().includes(sessSearch))
+    : sessAll;
+
+  $('#bind-sess-subtitle').textContent = activeWs
+    ? `${activeWs.name} · 共 ${sessAll.length} 个会话`
+    : '请先选择工作区';
+
+  const bannerEl = $('#bind-ws-inherit-banner');
+  if (activeWs) {
+    bannerEl.classList.remove('hidden');
+    const wsEffText = activeWs.effectiveModel
+      ? `<code>${escapeHtml(activeWs.effectiveModel)}</code>（${activeWs.inheritedFrom === 'workspace' ? '来自工作区设置' : '继承自客户端设置'}）`
+      : '未指定（沿用客户端请求原模型）';
+    bannerEl.innerHTML = `当前工作区默认生效模型：${wsEffText} —— 下方所有设为「跟随工作区」的会话将自动按此运行。`;
+  } else {
+    bannerEl.classList.add('hidden');
+  }
+
+  const sessListEl = $('#bind-sessions-list');
+  if (!activeWs) {
+    sessListEl.innerHTML = '<div class="empty-state">请先在中间栏选择工作区</div>';
+  } else if (!sessFiltered.length) {
+    sessListEl.innerHTML = '<div class="empty-state">该工作区下暂无会话记录，可点右上角「+ 新增」或先扫描本机。</div>';
+  } else {
+    const wsFollowLabel = activeWs.effectiveModel
+      ? `跟随工作区（${activeWs.effectiveModel}）`
+      : '跟随工作区（未指定）';
+
+    sessListEl.innerHTML = sessFiltered.map((s) => {
+      const timeStr = String(s.lastSeenAt || s.updatedAt || '').replace('T', ' ').slice(5, 16);
+      return `
+        <div class="cascade-item" style="cursor:default;">
+          <div class="cascade-item-top">
+            <span class="cascade-item-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</span>
+            ${inheritBadgeHtml(s.inheritedFrom, s.effectiveModel)}
+          </div>
+          <div class="cascade-item-path">${escapeHtml(s.sessionKey)}${timeStr ? ` · ${escapeHtml(timeStr)}` : ''}</div>
+          <div class="cascade-item-ctrl">
+            <select class="select cascade-select bind-sess-model" data-sess-key="${escapeHtml(s.sessionKey)}" title="为该会话单独指定模型或跟随工作区">
+              ${buildModelSelectOptions(s.defaultModel, wsFollowLabel)}
+            </select>
+            ${s.defaultModel
+              ? `<button type="button" class="btn-chip bind-reset-sess" data-sess-key="${escapeHtml(s.sessionKey)}" title="清除单独指定，恢复按工作区默认">恢复默认</button>`
+              : ''}
+            <button type="button" class="icon-btn bind-del-sess" data-sess-key="${escapeHtml(s.sessionKey)}" title="移除会话记录">✕</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    sessListEl.querySelectorAll('.bind-sess-model').forEach((sel) => {
+      sel.addEventListener('change', async () => {
+        try {
+          const res = await api('/api/bindings/sessions', {
+            method: 'POST',
+            body: {
+              clientId: activeClient.id,
+              workspaceKey: activeWs.key,
+              sessionKey: sel.dataset.sessKey,
+              defaultModel: sel.value,
+            },
+          });
+          state.bindings = res.bindings;
+          toast(sel.value ? `会话已单独指定为 ${sel.value}` : '会话已恢复跟随工作区默认', 'ok');
+          renderBindings();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+    });
+
+    sessListEl.querySelectorAll('.bind-reset-sess').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          const res = await api('/api/bindings/sessions', {
+            method: 'POST',
+            body: {
+              clientId: activeClient.id,
+              workspaceKey: activeWs.key,
+              sessionKey: btn.dataset.sessKey,
+              defaultModel: '',
+            },
+          });
+          state.bindings = res.bindings;
+          toast('会话已恢复按工作区默认', 'ok');
+          renderBindings();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+    });
+
+    sessListEl.querySelectorAll('.bind-del-sess').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          const res = await api('/api/bindings/sessions', {
+            method: 'DELETE',
+            body: {
+              clientId: activeClient.id,
+              workspaceKey: activeWs.key,
+              sessionKey: btn.dataset.sessKey,
+            },
+          });
+          state.bindings = res.bindings;
+          toast('已移除会话记录', 'ok');
+          renderBindings();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+    });
+  }
+}
+
+// ==================== TAB 3: 用量账本 ====================
+function populateLedgerFilters() {
+  const provSel = $('#ledger-provider');
+  const curProv = provSel.value;
+  provSel.innerHTML = '<option value="">全部供应商</option>'
+    + state.providers.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('');
+  provSel.value = curProv;
+}
+
+async function refreshLedger() {
+  const params = new URLSearchParams({
+    range: $('#ledger-range').value,
+    source: $('#ledger-source').value,
+    providerId: $('#ledger-provider').value,
+    status: $('#ledger-status').value,
+    limit: '100',
+  });
+  try {
+    const data = await api(`/api/ledger?${params.toString()}`);
+
+    // 动态补充来源下拉选项
+    const srcSel = $('#ledger-source');
+    const curSrc = srcSel.value;
+    const sources = new Set((data.bySource || []).map((s) => s.key));
+    if (curSrc) sources.add(curSrc);
+    srcSel.innerHTML = '<option value="">全部来源</option>'
+      + [...sources].sort().map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
+    srcSel.value = curSrc;
+
+    renderLedgerKpis(data.summary);
+    renderDailyChart(data.byDay || []);
+    renderRankList('#rank-source', data.bySource || []);
+    renderRankList('#rank-provider', data.byProvider || []);
+    renderRankList('#rank-model', data.byModel || []);
+    renderLedgerTable(data.recent || [], data.totalMatched || 0);
+  } catch (err) {
+    toast(`加载账本失败：${err.message}`, 'err');
+  }
+}
+
+function renderLedgerKpis(s) {
+  $('#ledger-kpis').innerHTML = `
+    <div class="kpi-card">
+      <div class="kpi-label">总请求 / 成功率</div>
+      <div class="kpi-val">${fmtNum(s.requests)}</div>
+      <div class="kpi-sub">成功 ${fmtNum(s.okRequests)} · 失败 ${fmtNum(s.errorRequests)} · 成功率 ${s.successRate}%</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">总 Token 消耗</div>
+      <div class="kpi-val">${fmtNum(s.totalTokens)}</div>
+      <div class="kpi-sub">输入 ${fmtNum(s.promptTokens)} · 输出 ${fmtNum(s.completionTokens)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">平均延迟 / 首字 TTFT</div>
+      <div class="kpi-val">${fmtMs(s.avgLatencyMs)}</div>
+      <div class="kpi-sub">平均流式 TTFT：${fmtMs(s.avgTtftMs)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">自动主备切换</div>
+      <div class="kpi-val">${fmtNum(s.fallbackRequests)}</div>
+      <div class="kpi-sub">由主路线故障自动容灾切换的请求次数</div>
+    </div>
+  `;
+}
+
+function renderDailyChart(byDay) {
+  const wrap = $('#daily-chart');
+  if (!byDay.length) {
+    $('#trend-subtitle').textContent = '暂无数据';
+    wrap.innerHTML = '<div class="empty-state" style="width:100%">当前时间范围内暂无请求记录</div>';
+    return;
+  }
+  const days = byDay.slice(-14);
+  const maxVal = Math.max(1, ...days.map((d) => d.totalTokens || d.requests));
+  const useTokens = days.some((d) => d.totalTokens > 0);
+  $('#trend-subtitle').textContent = useTokens ? '按日 Token 总量（近 14 天）' : '按日请求次数';
+
+  const w = 520;
+  const h = 156;
+  const barGap = 8;
+  const barW = Math.max(14, Math.floor((w - 20) / days.length) - barGap);
+
+  const bars = days.map((d, i) => {
+    const val = useTokens ? d.totalTokens : d.requests;
+    const bh = Math.max(4, Math.round((val / maxVal) * (h - 38)));
+    const x = 10 + i * (barW + barGap);
+    const y = h - 24 - bh;
+    const label = d.key.slice(5);
+    return `
+      <g>
+        <title>${d.key}: ${fmtNum(d.requests)} 次请求 / ${fmtNum(d.totalTokens)} tokens</title>
+        <rect x="${x}" y="${y}" width="${barW}" height="${bh}" rx="4" fill="#2563eb" opacity="0.86"></rect>
+        <text x="${x + barW / 2}" y="${h - 8}" text-anchor="middle" font-size="10" fill="#64748b">${escapeHtml(label)}</text>
+      </g>
+    `;
+  }).join('');
+
+  wrap.innerHTML = `<svg viewBox="0 0 ${Math.max(w, 20 + days.length * (barW + barGap))} ${h}" width="100%" height="${h}">${bars}</svg>`;
+}
+
+function renderRankList(sel, items) {
+  const el = $(sel);
+  if (!items.length) {
+    el.innerHTML = '<div class="empty-state">暂无数据</div>';
+    return;
+  }
+  const max = Math.max(1, ...items.map((x) => x.totalTokens || x.requests));
+  el.innerHTML = items.slice(0, 8).map((it) => {
+    const metric = it.totalTokens || it.requests;
+    const pct = Math.max(4, Math.round((metric / max) * 100));
+    return `
+      <div>
+        <div class="rank-item-head">
+          <strong>${escapeHtml(it.label)}</strong>
+          <span class="muted small">${fmtNum(it.requests)} 次 · ${fmtNum(it.totalTokens)} tok · ${fmtMs(it.avgLatencyMs)}</span>
+        </div>
+        <div class="rank-bar-bg"><div class="rank-bar-fill" style="width:${pct}%"></div></div>
+      </div>
+    `;
+  }).join('');
+}
+
+function renderLedgerTable(rows, total) {
+  $('#ledger-count-hint').textContent = `共匹配 ${fmtNum(total)} 条`;
+  const tbody = $('#ledger-tbody');
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="8" class="empty-state">暂无请求记录，发起一次模型调用后将自动出现在这里。</td></tr>';
+    return;
+  }
+  tbody.innerHTML = rows.map((r) => {
+    const timeShort = String(r.ts || '').replace('T', ' ').slice(5, 19);
+    const usageTag = r.usageSource === 'estimated' ? ' <span class="muted small">(估)</span>' : '';
+    const fbTag = r.fallbackUsed ? ' <span class="badge badge-warn">切备</span>' : '';
+    return `
+      <tr>
+        <td class="mono-inline">${escapeHtml(timeShort)}</td>
+        <td><span class="badge badge-primary">${escapeHtml(r.source || 'unknown')}</span></td>
+        <td><code>${escapeHtml(r.requestedModel || '-')}</code></td>
+        <td>${escapeHtml(r.providerId || '-')}/${escapeHtml(r.upstreamModel || '-')}${fbTag}</td>
+        <td>${r.stream ? 'SSE 流' : '非流式'}</td>
+        <td class="mono-inline">${r.ttftMs != null ? `${fmtMs(r.ttftMs)} / ` : ''}${fmtMs(r.latencyMs)}</td>
+        <td class="mono-inline">${fmtNum(r.promptTokens)} / ${fmtNum(r.completionTokens)} / <strong>${fmtNum(r.totalTokens)}</strong>${usageTag}</td>
+        <td>
+          ${r.ok
+            ? `<span class="badge badge-ok">${r.status || 200}</span>`
+            : `<span class="badge badge-danger" title="${escapeHtml(r.error || '')}">${r.status || 'ERR'}</span>`}
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+// ==================== TAB 4: 多端接入指南 ====================
+function renderConnect() {
+  const gw = state.health?.gatewayUrl || 'http://127.0.0.1:3738/v1';
+  const aliasIds = state.aliases.filter((a) => a.enabled !== false).map((a) => a.id);
+  const firstAlias = aliasIds[0] || 'chat-fast';
+
+  const cards = [
+    {
+      title: 'fishmem Studio（http://127.0.0.1:3737）',
+      desc: '直接作为单个 OpenAI 兼容 Provider 接入，或点击 fishmem Studio 内的「一键接入 ModelHub」。',
+      code: `Base URL: ${gw}\nAPI Key:  mh-fishmem-studio\n对话模型:  ${firstAlias}\n抽取模型:  extract-cheap`,
+    },
+    {
+      title: 'Cursor / OpenAI 兼容 IDE',
+      desc: '在 Models → OpenAI API Key 处填入来源标记 Key，Override OpenAI Base URL 填入本机网关。',
+      code: `OpenAI Base URL: ${gw}\nAPI Key:         mh-cursor\nCustom Models:   ${aliasIds.join(', ') || 'chat-fast, chat-pro'}`,
+    },
+    {
+      title: 'DSH / 本地代理脚本',
+      desc: '统一指向本地网关，用 mh-dsh 区分来源统计，随时在 ModelHub 后台无感切换真实模型或中转。',
+      code: `OPENAI_BASE_URL=${gw}\nOPENAI_API_KEY=mh-dsh\nMODEL=${firstAlias}`,
+    },
+    {
+      title: 'curl / Python / Node 快速验证',
+      desc: '支持标准 OpenAI SDK，可通过 X-ModelHub-Source 请求头或 mh-<来源> Key 精确打标。',
+      code: `curl ${gw}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer mh-curl-test" \\\n  -d '{"model":"${firstAlias}","messages":[{"role":"user","content":"你好"}]}'`,
+    },
+  ];
+
+  $('#connect-grid').innerHTML = cards.map((c, idx) => `
+    <div class="card">
+      <div class="card-title-row">
+        <h3>${escapeHtml(c.title)}</h3>
+        <button class="btn-chip copy-code-btn" data-idx="${idx}" type="button">复制配置</button>
+      </div>
+      <p class="muted small" style="margin:6px 0 0">${escapeHtml(c.desc)}</p>
+      <pre class="code-block">${escapeHtml(c.code)}</pre>
+    </div>
+  `).join('');
+
+  $('#connect-grid').querySelectorAll('.copy-code-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      copyText(cards[Number(btn.dataset.idx)].code, '配置片段已复制');
+    });
+  });
+}
+
+// ==================== TAB 5: 设置 ====================
+function renderSettings() {
+  const s = state.settings || {};
+  $('#set-enableFailover').checked = s.enableFailover !== false;
+  $('#set-includeUsageOnStream').checked = s.includeUsageOnStream !== false;
+  $('#set-exposeProviderModels').checked = s.exposeProviderModels !== false;
+  $('#set-defaultTimeoutMs').value = s.defaultTimeoutMs || 90000;
+  $('#set-probeTimeoutMs').value = s.probeTimeoutMs || 12000;
+  $('#set-failoverStatuses').value = (s.failoverStatuses || [408, 429, 500, 502, 503, 504]).join(',');
+  $('#set-requireLocalToken').checked = Boolean(s.requireLocalToken);
+
+  const tokens = s.localTokens || [];
+  const listEl = $('#tokens-list');
+  if (!tokens.length) {
+    listEl.innerHTML = '<div class="empty-state">暂未创建专用本地令牌（默认本机免鉴权，可用 mh-来源 名直接调用）。</div>';
+  } else {
+    listEl.innerHTML = tokens.map((t, idx) => `
+      <div class="token-item">
+        <div>
+          <strong>${escapeHtml(t.label)}</strong>
+          <code style="margin-left:8px">${escapeHtml(t.tokenMasked)}</code>
+        </div>
+        <button class="btn btn-danger-outline btn-sm del-token-btn" data-idx="${idx}" type="button">删除</button>
+      </div>
+    `).join('');
+
+    listEl.querySelectorAll('.del-token-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          await api(`/api/settings/tokens/${btn.dataset.idx}`, { method: 'DELETE' });
+          toast('令牌已移除', 'ok');
+          await refreshAll();
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      });
+    });
+  }
+}
+
+// ==================== 事件绑定 ====================
+function bindEvents() {
+  // 标签切换
+  document.querySelectorAll('.tab').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      document.querySelectorAll('.tab').forEach((t) => t.classList.remove('active'));
+      document.querySelectorAll('.panel').forEach((p) => p.classList.remove('active'));
+      tab.classList.add('active');
+      $(`#panel-${tab.dataset.tab}`).classList.add('active');
+      if (tab.dataset.tab === 'ledger') refreshLedger();
+    });
+  });
+
+  $('#copy-gateway-btn').addEventListener('click', () => {
+    copyText(state.health?.gatewayUrl || 'http://127.0.0.1:3738/v1', '本地网关地址已复制');
+  });
+
+  $('#global-refresh-btn').addEventListener('click', async () => {
+    await refreshAll();
+    if ($('#panel-ledger').classList.contains('active')) await refreshLedger();
+    toast('已刷新', 'ok');
+  });
+
+  // 供应商相关
+  $('#import-dsh-btn').addEventListener('click', openDshModal);
+  $('#dsh-modal-close').addEventListener('click', closeDshModal);
+  $('#dsh-cancel-btn').addEventListener('click', closeDshModal);
+  $('#dsh-rescan-btn').addEventListener('click', () => runDshScan(true));
+  $('#dsh-profile-select').addEventListener('change', () => runDshScan(true));
+  $('#dsh-sel-withkey').addEventListener('click', () => {
+    state.dshSelected = new Set((state.dshScan?.items || []).filter((x) => x.hasKey).map((x) => x.id));
+    renderDshScanItems();
+  });
+  $('#dsh-sel-all').addEventListener('click', () => {
+    state.dshSelected = new Set((state.dshScan?.items || []).map((x) => x.id));
+    renderDshScanItems();
+  });
+  $('#dsh-sel-none').addEventListener('click', () => {
+    state.dshSelected = new Set();
+    renderDshScanItems();
+  });
+  $('#dsh-apply-btn').addEventListener('click', async () => {
+    const selectedIds = [...state.dshSelected];
+    if (!selectedIds.length) return;
+    const btn = $('#dsh-apply-btn');
+    const old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '导入中...';
+    try {
+      const res = await api('/api/import/dsh/apply', {
+        method: 'POST',
+        body: {
+          dshDir: $('#dsh-dir-input').value.trim() || undefined,
+          profile: $('#dsh-profile-select').value || '__all__',
+          selectedIds,
+          overwriteExisting: $('#dsh-opt-overwrite').checked,
+          enableImported: $('#dsh-opt-enable').checked,
+        },
+      });
+      closeDshModal();
+      toast(`导入完成：新增 ${res.imported.length} 项、更新 ${res.updated.length} 项${res.skipped.length ? `、跳过 ${res.skipped.length} 项` : ''}`, 'ok');
+      await refreshAll();
+    } catch (err) {
+      toast(`导入失败：${err.message}`, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  });
+
+  $('#add-provider-btn').addEventListener('click', () => openProviderModal(null));
+  $('#provider-modal-close').addEventListener('click', closeProviderModal);
+  $('#pf-cancel-btn').addEventListener('click', closeProviderModal);
+
+  $('#probe-all-btn').addEventListener('click', async () => {
+    const enabled = state.providers.filter((p) => p.enabled);
+    if (!enabled.length) return toast('当前没有已启用的供应商', 'err');
+    const btn = $('#probe-all-btn');
+    btn.disabled = true;
+    btn.textContent = '测速中...';
+    try {
+      await Promise.all(enabled.map(async (p) => {
+        const res = await api(`/api/providers/${encodeURIComponent(p.id)}/probe`, {
+          method: 'POST',
+          body: { mode: 'auto', saveModels: false },
+        });
+        state.probeCache[p.id] = res.probe;
+      }));
+      renderProviders();
+      toast(`已完成 ${enabled.length} 个供应商连通测速`, 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '⚡ 一键测速全部启用项';
+    }
+  });
+
+  document.querySelectorAll('#provider-templates .btn-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tpl = TEMPLATES[btn.dataset.tpl];
+      if (!tpl) return;
+      $('#pf-id').value = tpl.id;
+      $('#pf-name').value = tpl.name;
+      $('#pf-baseUrl').value = tpl.baseUrl;
+      $('#pf-models').value = (tpl.models || []).join('\n');
+      $('#pf-note').value = tpl.note || '';
+      if (tpl.apiKey) $('#pf-apiKey').value = tpl.apiKey;
+    });
+  });
+
+  $('#pf-probe-btn').addEventListener('click', async () => {
+    const box = $('#pf-probe-output');
+    box.classList.remove('hidden');
+    box.textContent = '正在探测上游连通与拉取模型...';
+    try {
+      let extraHeaders = {};
+      const ehRaw = $('#pf-extraHeaders').value.trim();
+      if (ehRaw) extraHeaders = JSON.parse(ehRaw);
+      const res = await api('/api/providers/probe-draft', {
+        method: 'POST',
+        body: {
+          id: state.editingProviderId || $('#pf-id').value.trim(),
+          baseUrl: $('#pf-baseUrl').value.trim(),
+          apiKey: $('#pf-apiKey').value.trim(),
+          extraHeaders,
+          models: $('#pf-models').value.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean),
+          mode: 'auto',
+        },
+      });
+      const pr = res.probe;
+      if (pr.ok) {
+        if (pr.models?.length) {
+          const cur = $('#pf-models').value.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
+          const merged = [...new Set([...cur, ...pr.models])];
+          $('#pf-models').value = merged.join('\n');
+        }
+        box.textContent = `✓ 连通成功（${pr.mode} · ${fmtMs(pr.latencyMs)}）${pr.models?.length ? `，已自动填入 ${pr.models.length} 个模型` : ''}`;
+      } else {
+        box.textContent = `✕ 测速失败（${fmtMs(pr.latencyMs)}）：${pr.error}`;
+      }
+    } catch (err) {
+      box.textContent = `✕ 错误：${err.message}`;
+    }
+  });
+
+  $('#provider-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      let extraHeaders = {};
+      const ehRaw = $('#pf-extraHeaders').value.trim();
+      if (ehRaw) extraHeaders = JSON.parse(ehRaw);
+      const payload = {
+        id: $('#pf-id').value.trim(),
+        name: $('#pf-name').value.trim(),
+        baseUrl: $('#pf-baseUrl').value.trim(),
+        models: $('#pf-models').value.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean),
+        timeoutMs: Number($('#pf-timeoutMs').value) || 90000,
+        note: $('#pf-note').value.trim(),
+        extraHeaders,
+        enabled: $('#pf-enabled').checked,
+        includeUsageOnStream: $('#pf-includeUsage').checked,
+      };
+      if ($('#pf-clearKey').checked) {
+        payload.clearApiKey = true;
+      } else if ($('#pf-apiKey').value.trim()) {
+        payload.apiKey = $('#pf-apiKey').value.trim();
+      }
+      await api('/api/providers', { method: 'POST', body: payload });
+      closeProviderModal();
+      toast('供应商配置已保存', 'ok');
+      await refreshAll();
+    } catch (err) {
+      toast(`保存失败：${err.message}`, 'err');
+    }
+  });
+
+  // 逻辑别名相关
+  $('#add-alias-btn').addEventListener('click', () => openAliasModal(null));
+  $('#alias-modal-close').addEventListener('click', () => $('#alias-modal').classList.add('hidden'));
+  $('#af-cancel-btn').addEventListener('click', () => $('#alias-modal').classList.add('hidden'));
+
+  $('#af-add-target-btn').addEventListener('click', () => {
+    const firstProv = state.providers[0];
+    state.aliasDraftTargets.push({
+      providerId: firstProv?.id || '',
+      model: firstProv?.models?.[0] || '',
+      enabled: true,
+    });
+    renderAliasTargetsEditor();
+  });
+
+  $('#alias-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/api/aliases', {
+        method: 'POST',
+        body: {
+          id: $('#af-id').value.trim(),
+          name: $('#af-name').value.trim(),
+          description: $('#af-description').value.trim(),
+          enabled: $('#af-enabled').checked,
+          targets: state.aliasDraftTargets,
+        },
+      });
+      $('#alias-modal').classList.add('hidden');
+      toast('逻辑别名已保存', 'ok');
+      await refreshAll();
+    } catch (err) {
+      toast(`保存失败：${err.message}`, 'err');
+    }
+  });
+
+  // 路由模拟器
+  $('#sim-run-btn').addEventListener('click', async () => {
+    const model = $('#sim-model-input').value.trim();
+    if (!model) return toast('请先输入要模拟解析的模型名', 'err');
+    const resEl = $('#sim-result');
+    try {
+      const r = await fetch('/api/aliases/resolve', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model }),
+      });
+      const data = await r.json();
+      if (data.ok) {
+        const chain = data.candidates
+          .map((c) => `[${c.order === 1 ? '主' : `备${c.order - 1}`}] ${c.providerName}/${c.model}`)
+          .join('  →  ');
+        resEl.innerHTML = `<span class="badge badge-ok">命中 (${escapeHtml(data.resolvedVia)})</span> <span class="mono-inline" style="margin-left:6px">${escapeHtml(chain)}</span>`;
+      } else {
+        resEl.innerHTML = `<span class="badge badge-danger">未命中</span> <span class="muted" style="margin-left:6px">${escapeHtml(data.error)}</span>`;
+      }
+    } catch (err) {
+      resEl.textContent = err.message;
+    }
+  });
+
+  // 三级会话模型绑定相关
+  $('#bind-discover-btn').addEventListener('click', async () => {
+    const btn = $('#bind-discover-btn');
+    const old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '扫描中...';
+    try {
+      const res = await api('/api/bindings/discover', {
+        method: 'POST',
+        body: { includeTemp: $('#bind-include-temp').checked },
+      });
+      state.bindings = { clients: res.clients || [] };
+      renderBindings();
+      toast(`扫描完成：新发现 ${res.discoveredWorkspaces} 个工作区、${res.discoveredSessions} 个会话`, 'ok');
+    } catch (err) {
+      toast(`扫描失败：${err.message}`, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  });
+
+  $('#bind-ws-search').addEventListener('input', renderBindings);
+  $('#bind-sess-search').addEventListener('input', renderBindings);
+
+  $('#bind-add-client-btn').addEventListener('click', async () => {
+    const id = prompt('输入新客户端 / Harness ID（例如 claude-code、my-agent、openclaw）：');
+    if (!id || !id.trim()) return;
+    const name = prompt('输入显示名称（留空同 ID）：', id.trim());
+    try {
+      const res = await api('/api/bindings/clients', {
+        method: 'POST',
+        body: { id: id.trim(), name: (name || id).trim() },
+      });
+      state.bindings = res.bindings;
+      state.selectedClientId = res.client.id;
+      state.selectedWorkspaceKey = '';
+      renderBindings();
+      toast(`已新增客户端 ${res.client.name}`, 'ok');
+    } catch (err) { toast(err.message, 'err'); }
+  });
+
+  $('#bind-add-ws-btn').addEventListener('click', async () => {
+    if (!state.selectedClientId) return toast('请先选择客户端', 'err');
+    const key = prompt('输入工作区路径或标识（例如 C:\\Projects\\my-app 或 /workspace/my-app）：');
+    if (!key || !key.trim()) return;
+    const name = prompt('输入工作区简称（留空自动取目录名）：', '');
+    try {
+      const res = await api('/api/bindings/workspaces', {
+        method: 'POST',
+        body: { clientId: state.selectedClientId, key: key.trim(), name: (name || '').trim() || undefined },
+      });
+      state.bindings = res.bindings;
+      state.selectedWorkspaceKey = res.workspace.key;
+      renderBindings();
+      toast(`已新增工作区 ${res.workspace.name}`, 'ok');
+    } catch (err) { toast(err.message, 'err'); }
+  });
+
+  $('#bind-add-sess-btn').addEventListener('click', async () => {
+    if (!state.selectedClientId || !state.selectedWorkspaceKey) return toast('请先选择客户端与工作区', 'err');
+    const sessionKey = prompt('输入会话 ID（例如 session-001 或 studio-xxx）：');
+    if (!sessionKey || !sessionKey.trim()) return;
+    const title = prompt('输入会话标题（留空同 ID）：', sessionKey.trim());
+    try {
+      const res = await api('/api/bindings/sessions', {
+        method: 'POST',
+        body: {
+          clientId: state.selectedClientId,
+          workspaceKey: state.selectedWorkspaceKey,
+          sessionKey: sessionKey.trim(),
+          title: (title || sessionKey).trim(),
+        },
+      });
+      state.bindings = res.bindings;
+      renderBindings();
+      toast(`已新增会话 ${res.session.title}`, 'ok');
+    } catch (err) { toast(err.message, 'err'); }
+  });
+
+  // 账本筛选
+  ['#ledger-range', '#ledger-source', '#ledger-provider', '#ledger-status'].forEach((sel) => {
+    $(sel).addEventListener('change', refreshLedger);
+  });
+  $('#ledger-refresh-btn').addEventListener('click', refreshLedger);
+  $('#ledger-clear-btn').addEventListener('click', async () => {
+    if (!confirm('确定清空本地所有月份的用量账本文件吗？此操作不可撤销。')) return;
+    try {
+      await api('/api/ledger', { method: 'DELETE' });
+      toast('账本已清空', 'ok');
+      await refreshLedger();
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  // 网关设置
+  $('#settings-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const failoverStatuses = $('#set-failoverStatuses').value
+        .split(/[\s,]+/)
+        .map((n) => Number(n))
+        .filter((n) => Number.isInteger(n) && n >= 400 && n < 600);
+      await api('/api/settings', {
+        method: 'POST',
+        body: {
+          enableFailover: $('#set-enableFailover').checked,
+          includeUsageOnStream: $('#set-includeUsageOnStream').checked,
+          exposeProviderModels: $('#set-exposeProviderModels').checked,
+          defaultTimeoutMs: Number($('#set-defaultTimeoutMs').value) || 90000,
+          probeTimeoutMs: Number($('#set-probeTimeoutMs').value) || 12000,
+          failoverStatuses,
+          requireLocalToken: $('#set-requireLocalToken').checked,
+        },
+      });
+      toast('网关设置已保存', 'ok');
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('#create-token-btn').addEventListener('click', async () => {
+    const label = $('#new-token-label').value.trim() || 'client';
+    try {
+      const res = await api('/api/settings/tokens', {
+        method: 'POST',
+        body: { label },
+      });
+      $('#new-token-label').value = '';
+      const banner = $('#created-token-banner');
+      banner.classList.remove('hidden');
+      banner.innerHTML = `
+        <strong>新令牌已生成（仅本次显示明文，请立即复制）：</strong><br />
+        <code>${escapeHtml(res.created.token)}</code>
+        <button class="btn-chip" id="copy-new-token-btn" type="button" style="margin-left:8px">复制令牌</button>
+      `;
+      $('#copy-new-token-btn').addEventListener('click', () => copyText(res.created.token, '新令牌已复制'));
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+}
+
+bindEvents();
+refreshAll();

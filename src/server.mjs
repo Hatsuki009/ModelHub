@@ -1,0 +1,672 @@
+// modelhub/src/server.mjs —— 多端兼容本地模型 API 网关 + 管理台服务端
+
+import { createServer } from 'node:http';
+import { existsSync, readFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { DEFAULT_HOST, DEFAULT_PORT } from './defaults.mjs';
+import {
+  deleteAlias,
+  deleteProvider,
+  ensureDataDir,
+  loadAliases,
+  loadProviders,
+  loadSettings,
+  publicProvider,
+  publicSettings,
+  sanitizeId,
+  updateSettings,
+  upsertAlias,
+  upsertProvider,
+} from './store.mjs';
+import { buildCatalog, buildOpenAiModelsList, resolveRoute } from './router.mjs';
+import { checkLocalAuth, detectRequestContext, handleChatCompletions, handleEmbeddings } from './proxy.mjs';
+import { probeChatEndpoint, probeProvider } from './probe.mjs';
+import { appendLedger, clearLedger, queryLedger } from './ledger.mjs';
+import { applyDshImport, defaultDshDir, scanDshConfig } from './dsh-importer.mjs';
+import {
+  buildBindingsView,
+  deleteClient,
+  deleteSession,
+  deleteWorkspace,
+  discoverLocalContexts,
+  loadBindings,
+  resolveEffectiveBinding,
+  upsertClient,
+  upsertSession,
+  upsertWorkspace,
+} from './bindings.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(HERE, '..');
+const UI_DIR = resolve(REPO_ROOT, 'ui');
+const PKG_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8')).version || '0.1.0';
+  } catch {
+    return '0.1.0';
+  }
+})();
+
+const MAX_BODY_BYTES = 16 * 1024 * 1024; // 16MB，支持长上下文与图片 base64
+
+function isLoopbackHost(host) {
+  const h = String(host ?? '').trim().toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+function corsHeadersFor(req, settings) {
+  const origin = String(req.headers?.origin ?? '').trim();
+  if (!origin) return {};
+  const allowed = Array.isArray(settings?.corsOrigins) ? settings.corsOrigins : [];
+  const isLocalOrigin = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin);
+  if (isLocalOrigin || allowed.includes(origin) || allowed.includes('*')) {
+    return {
+      'access-control-allow-origin': origin,
+      'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
+      'access-control-allow-headers': 'Content-Type, Authorization, X-API-Key, X-ModelHub-Source, X-Client-Source, X-ModelHub-Workspace, X-ModelHub-Session, X-ModelHub-Bypass-Binding',
+      'access-control-expose-headers': 'X-ModelHub-Request-Id, X-ModelHub-Provider, X-ModelHub-Model, X-ModelHub-Fallback, X-ModelHub-Binding, X-ModelHub-Effective-Model',
+      vary: 'Origin',
+    };
+  }
+  return {};
+}
+
+function sendJson(res, status, obj, extraHeaders = {}) {
+  const body = `${JSON.stringify(obj)}\n`;
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+async function readJsonBody(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > MAX_BODY_BYTES) {
+      throw Object.assign(new Error('请求体超过 16MB 上限'), { statusCode: 413 });
+    }
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw Object.assign(new Error('请求体不是合法的 JSON'), { statusCode: 400 });
+  }
+}
+
+function serveStaticUi(res, fileName, contentType) {
+  const fp = join(UI_DIR, fileName);
+  if (!existsSync(fp)) {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('UI 资源未找到');
+    return;
+  }
+  const content = readFileSync(fp);
+  res.writeHead(200, {
+    'content-type': contentType,
+    'cache-control': 'no-cache',
+  });
+  res.end(content);
+}
+
+/**
+ * 创建 ModelHub HTTP Server 实例（可被 CLI 或自动化测试直接调用）。
+ */
+export function createModelHubServer(opts = {}) {
+  const host = String(opts.host ?? DEFAULT_HOST).trim() || DEFAULT_HOST;
+  const port = Number.isFinite(Number(opts.port)) ? Number(opts.port) : DEFAULT_PORT;
+  const allowNonLocal = Boolean(opts.allowNonLocal);
+  if (!allowNonLocal && !isLoopbackHost(host)) {
+    throw new Error(`出于安全限制，ModelHub 默认只允许绑定本机地址（127.0.0.1 / localhost），收到: ${host}`);
+  }
+  const dataDir = resolve(opts.dataDir ?? join(REPO_ROOT, 'data'));
+  ensureDataDir(dataDir);
+  // 首次启动即初始化骨架文件，方便用户查看与备份
+  loadProviders(dataDir);
+  loadAliases(dataDir);
+  loadSettings(dataDir);
+  loadBindings(dataDir);
+
+  const startedAt = Date.now();
+
+  const server = createServer(async (req, res) => {
+    const settings = loadSettings(dataDir);
+    const corsHeaders = corsHeadersFor(req, settings);
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, corsHeaders);
+      res.end();
+      return;
+    }
+
+    const urlObj = new URL(req.url || '/', `http://${host}:${port}`);
+    const pathname = urlObj.pathname;
+    const method = (req.method || 'GET').toUpperCase();
+
+    try {
+      // ================== 静态可视化管理界面 ==================
+      if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
+        return serveStaticUi(res, 'index.html', 'text/html; charset=utf-8');
+      }
+      if (method === 'GET' && pathname === '/style.css') {
+        return serveStaticUi(res, 'style.css', 'text/css; charset=utf-8');
+      }
+      if (method === 'GET' && pathname === '/app.js') {
+        return serveStaticUi(res, 'app.js', 'application/javascript; charset=utf-8');
+      }
+
+      // ================== OpenAI 兼容网关 (/v1/*) ==================
+      if (pathname === '/v1/models' && method === 'GET') {
+        const auth = checkLocalAuth(req, settings);
+        if (!auth.ok) {
+          return sendJson(res, 401, { error: { message: auth.error, type: 'authentication_error' } }, corsHeaders);
+        }
+        const providers = loadProviders(dataDir);
+        const aliases = loadAliases(dataDir);
+        return sendJson(res, 200, buildOpenAiModelsList(providers, aliases, settings), corsHeaders);
+      }
+
+      if (pathname === '/v1/chat/completions' && method === 'POST') {
+        const auth = checkLocalAuth(req, settings);
+        if (!auth.ok) {
+          return sendJson(res, 401, { error: { message: auth.error, type: 'authentication_error' } }, corsHeaders);
+        }
+        const body = await readJsonBody(req);
+        const providers = loadProviders(dataDir);
+        const aliases = loadAliases(dataDir);
+        const requestContext = detectRequestContext(req, settings, auth.matchedLabel);
+        return await handleChatCompletions({
+          req,
+          res,
+          body,
+          dataDir,
+          providers,
+          aliases,
+          settings,
+          source: requestContext.clientId,
+          requestContext,
+          corsHeaders,
+        });
+      }
+
+      if (pathname === '/v1/embeddings' && method === 'POST') {
+        const auth = checkLocalAuth(req, settings);
+        if (!auth.ok) {
+          return sendJson(res, 401, { error: { message: auth.error, type: 'authentication_error' } }, corsHeaders);
+        }
+        const body = await readJsonBody(req);
+        const providers = loadProviders(dataDir);
+        const aliases = loadAliases(dataDir);
+        const requestContext = detectRequestContext(req, settings, auth.matchedLabel);
+        return await handleEmbeddings({
+          req,
+          res,
+          body,
+          dataDir,
+          providers,
+          aliases,
+          settings,
+          source: requestContext.clientId,
+          corsHeaders,
+        });
+      }
+
+      // ================== 本地管理 API (/api/*) ==================
+      if (pathname === '/api/health' && method === 'GET') {
+        const addr = server.address();
+        const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+        return sendJson(res, 200, {
+          ok: true,
+          service: 'modelhub',
+          version: PKG_VERSION,
+          host,
+          port: actualPort,
+          gatewayUrl: `http://${host}:${actualPort}/v1`,
+          uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+          dataDir,
+        }, corsHeaders);
+      }
+
+      if (pathname === '/api/catalog' && method === 'GET') {
+        const providers = loadProviders(dataDir);
+        const aliases = loadAliases(dataDir);
+        const addr = server.address();
+        const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+        return sendJson(res, 200, {
+          ok: true,
+          gatewayUrl: `http://${host}:${actualPort}/v1`,
+          ...buildCatalog(providers, aliases),
+        }, corsHeaders);
+      }
+
+      if (pathname === '/api/state' && method === 'GET') {
+        const providers = loadProviders(dataDir);
+        const aliases = loadAliases(dataDir);
+        const addr = server.address();
+        const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+        const todayLedger = queryLedger(dataDir, { range: 'today', limit: 1 });
+        const weekLedger = queryLedger(dataDir, { range: '7d', limit: 1 });
+        return sendJson(res, 200, {
+          ok: true,
+          health: {
+            service: 'modelhub',
+            version: PKG_VERSION,
+            host,
+            port: actualPort,
+            gatewayUrl: `http://${host}:${actualPort}/v1`,
+            uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+            dataDir,
+          },
+          providers: providers.map(publicProvider),
+          aliases,
+          settings: publicSettings(settings),
+          catalog: buildCatalog(providers, aliases),
+          bindings: buildBindingsView(loadBindings(dataDir)),
+          quickStats: {
+            today: todayLedger.summary,
+            week: weekLedger.summary,
+          },
+        }, corsHeaders);
+      }
+
+      // --- 三级联动模型策略（客户端 → 工作区 → 会话） ---
+      if (pathname === '/api/bindings' && method === 'GET') {
+        return sendJson(res, 200, {
+          ok: true,
+          ...buildBindingsView(loadBindings(dataDir)),
+        }, corsHeaders);
+      }
+
+      if (pathname === '/api/bindings/discover' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = discoverLocalContexts(dataDir, {
+          dshDir: body?.dshDir || undefined,
+          fishmemRoot: body?.fishmemRoot || undefined,
+          includeTemp: Boolean(body?.includeTemp),
+          maxSessionsPerWorkspace: body?.maxSessionsPerWorkspace,
+        });
+        return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
+      }
+
+      if (pathname === '/api/bindings/resolve' && method === 'GET') {
+        const doc = loadBindings(dataDir);
+        const resolved = resolveEffectiveBinding(doc, {
+          clientId: urlObj.searchParams.get('client') || '',
+          workspaceKey: urlObj.searchParams.get('workspace') || '',
+          sessionKey: urlObj.searchParams.get('session') || '',
+          requestedModel: urlObj.searchParams.get('model') || '',
+        });
+        return sendJson(res, 200, { ok: true, ...resolved }, corsHeaders);
+      }
+
+      if (pathname === '/api/bindings/clients' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const saved = upsertClient(dataDir, body);
+        return sendJson(res, 200, {
+          ok: true,
+          client: saved,
+          bindings: buildBindingsView(loadBindings(dataDir)),
+        }, corsHeaders);
+      }
+
+      const clientDelMatch = pathname.match(/^\/api\/bindings\/clients\/([^/]+)$/);
+      if (clientDelMatch && method === 'DELETE') {
+        const id = decodeURIComponent(clientDelMatch[1]);
+        const removed = deleteClient(dataDir, id);
+        if (!removed) return sendJson(res, 404, { ok: false, error: `未找到客户端: ${id}` }, corsHeaders);
+        return sendJson(res, 200, {
+          ok: true,
+          bindings: buildBindingsView(loadBindings(dataDir)),
+        }, corsHeaders);
+      }
+
+      if (pathname === '/api/bindings/workspaces' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const saved = upsertWorkspace(dataDir, body);
+        return sendJson(res, 200, {
+          ok: true,
+          workspace: saved,
+          bindings: buildBindingsView(loadBindings(dataDir)),
+        }, corsHeaders);
+      }
+
+      if (pathname === '/api/bindings/workspaces' && method === 'DELETE') {
+        const body = await readJsonBody(req);
+        const removed = deleteWorkspace(dataDir, body?.clientId, body?.key);
+        if (!removed) return sendJson(res, 404, { ok: false, error: '未找到对应工作区' }, corsHeaders);
+        return sendJson(res, 200, {
+          ok: true,
+          bindings: buildBindingsView(loadBindings(dataDir)),
+        }, corsHeaders);
+      }
+
+      if (pathname === '/api/bindings/sessions' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const saved = upsertSession(dataDir, body);
+        return sendJson(res, 200, {
+          ok: true,
+          session: saved,
+          bindings: buildBindingsView(loadBindings(dataDir)),
+        }, corsHeaders);
+      }
+
+      if (pathname === '/api/bindings/sessions' && method === 'DELETE') {
+        const body = await readJsonBody(req);
+        const removed = deleteSession(dataDir, body?.clientId, body?.workspaceKey, body?.sessionKey);
+        if (!removed) return sendJson(res, 404, { ok: false, error: '未找到对应会话' }, corsHeaders);
+        return sendJson(res, 200, {
+          ok: true,
+          bindings: buildBindingsView(loadBindings(dataDir)),
+        }, corsHeaders);
+      }
+
+      // --- 供应商管理 ---
+      if (pathname === '/api/providers' && method === 'GET') {
+        return sendJson(res, 200, {
+          ok: true,
+          providers: loadProviders(dataDir).map(publicProvider),
+        }, corsHeaders);
+      }
+
+      if (pathname === '/api/providers' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const saved = upsertProvider(dataDir, body);
+        return sendJson(res, 200, {
+          ok: true,
+          provider: publicProvider(saved),
+          providers: loadProviders(dataDir).map(publicProvider),
+        }, corsHeaders);
+      }
+
+      // --- 从 DSH 只读扫描并一键导入 ---
+      if (pathname === '/api/import/dsh/scan' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = scanDshConfig({
+          dshDir: body?.dshDir || defaultDshDir(),
+          profile: body?.profile || '__all__',
+          dataDir,
+        });
+        return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
+      }
+
+      if (pathname === '/api/import/dsh/apply' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = applyDshImport({
+          dshDir: body?.dshDir || defaultDshDir(),
+          profile: body?.profile || '__all__',
+          dataDir,
+          selectedIds: Array.isArray(body?.selectedIds) ? body.selectedIds : [],
+          overwriteExisting: body?.overwriteExisting !== false,
+          enableImported: body?.enableImported !== false,
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          ...result,
+          providers: loadProviders(dataDir).map(publicProvider),
+        }, corsHeaders);
+      }
+
+      if (pathname === '/api/providers/probe-draft' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const existing = body?.id
+          ? loadProviders(dataDir).find((p) => p.id === sanitizeId(body.id))
+          : null;
+        const draftProvider = {
+          id: sanitizeId(body?.id || 'draft'),
+          name: String(body?.name || '草稿供应商'),
+          baseUrl: String(body?.baseUrl ?? existing?.baseUrl ?? '').trim().replace(/\/+$/, ''),
+          apiKey: typeof body?.apiKey === 'string' && body.apiKey.trim()
+            ? body.apiKey.trim()
+            : (existing?.apiKey || ''),
+          extraHeaders: body?.extraHeaders ?? existing?.extraHeaders ?? {},
+          models: Array.isArray(body?.models) ? body.models : (existing?.models ?? []),
+        };
+        if (!draftProvider.baseUrl) {
+          return sendJson(res, 400, { ok: false, error: '请先填写 Base URL' }, corsHeaders);
+        }
+        const result = await probeProvider(draftProvider, {
+          mode: body?.mode || 'auto',
+          model: body?.model,
+          timeoutMs: settings.probeTimeoutMs,
+        });
+        return sendJson(res, 200, { ok: true, probe: result }, corsHeaders);
+      }
+
+      const provProbeMatch = pathname.match(/^\/api\/providers\/([^/]+)\/probe$/);
+      if (provProbeMatch && method === 'POST') {
+        const id = decodeURIComponent(provProbeMatch[1]);
+        const body = await readJsonBody(req);
+        const prov = loadProviders(dataDir).find((p) => p.id === sanitizeId(id));
+        if (!prov) return sendJson(res, 404, { ok: false, error: `未找到供应商: ${id}` }, corsHeaders);
+
+        const result = await probeProvider(prov, {
+          mode: body?.mode || 'auto',
+          model: body?.model,
+          timeoutMs: settings.probeTimeoutMs,
+        });
+
+        let updatedProvider = null;
+        if (result.ok && body?.saveModels && Array.isArray(result.models) && result.models.length) {
+          const merged = [...new Set([...(prov.models ?? []), ...result.models])];
+          updatedProvider = publicProvider(upsertProvider(dataDir, { id: prov.id, baseUrl: prov.baseUrl, models: merged }));
+        }
+        return sendJson(res, 200, { ok: true, probe: result, provider: updatedProvider }, corsHeaders);
+      }
+
+      const provDeleteMatch = pathname.match(/^\/api\/providers\/([^/]+)$/);
+      if (provDeleteMatch && method === 'DELETE') {
+        const id = decodeURIComponent(provDeleteMatch[1]);
+        const removed = deleteProvider(dataDir, id);
+        if (!removed) return sendJson(res, 404, { ok: false, error: `未找到供应商: ${id}` }, corsHeaders);
+        return sendJson(res, 200, {
+          ok: true,
+          providers: loadProviders(dataDir).map(publicProvider),
+        }, corsHeaders);
+      }
+
+      // --- 逻辑别名与主备管理 ---
+      if (pathname === '/api/aliases' && method === 'GET') {
+        return sendJson(res, 200, { ok: true, aliases: loadAliases(dataDir) }, corsHeaders);
+      }
+
+      if (pathname === '/api/aliases' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const saved = upsertAlias(dataDir, body);
+        return sendJson(res, 200, {
+          ok: true,
+          alias: saved,
+          aliases: loadAliases(dataDir),
+        }, corsHeaders);
+      }
+
+      if (pathname === '/api/aliases/resolve' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const providers = loadProviders(dataDir);
+        const aliases = loadAliases(dataDir);
+        const route = resolveRoute(body?.model, providers, aliases);
+        return sendJson(res, 200, {
+          ok: route.ok,
+          resolvedVia: route.resolvedVia,
+          aliasId: route.aliasId || '',
+          error: route.error || '',
+          candidates: route.candidates.map((c, idx) => ({
+            order: idx + 1,
+            role: idx === 0 ? 'primary' : `fallback-${idx}`,
+            providerId: c.provider.id,
+            providerName: c.provider.name,
+            model: c.model,
+            hasKey: Boolean(c.provider.apiKey),
+          })),
+          skipped: route.skipped,
+        }, corsHeaders);
+      }
+
+      const aliasTestMatch = pathname.match(/^\/api\/aliases\/([^/]+)\/test$/);
+      if (aliasTestMatch && method === 'POST') {
+        const aliasId = decodeURIComponent(aliasTestMatch[1]);
+        const providers = loadProviders(dataDir);
+        const aliases = loadAliases(dataDir);
+        const route = resolveRoute(aliasId, providers, aliases);
+        if (!route.ok) {
+          return sendJson(res, 200, { ok: false, error: route.error, attempts: [] }, corsHeaders);
+        }
+
+        const attempts = [];
+        for (let i = 0; i < route.candidates.length; i += 1) {
+          const c = route.candidates[i];
+          const r = await probeChatEndpoint(c.provider, c.model, settings.probeTimeoutMs);
+          attempts.push({
+            order: i + 1,
+            providerId: c.provider.id,
+            providerName: c.provider.name,
+            model: c.model,
+            ...r,
+          });
+          if (r.ok) {
+            appendLedger(dataDir, {
+              requestId: `mh_test_${Date.now().toString(36)}`,
+              endpoint: '/v1/chat/completions',
+              source: 'modelhub-ui-test',
+              requestedModel: aliasId,
+              resolvedVia: route.resolvedVia,
+              providerId: c.provider.id,
+              providerName: c.provider.name,
+              upstreamModel: c.model,
+              stream: false,
+              ok: true,
+              status: r.status || 200,
+              latencyMs: r.latencyMs,
+              promptTokens: Number(r.usage?.prompt_tokens) || 0,
+              completionTokens: Number(r.usage?.completion_tokens) || 0,
+              totalTokens: Number(r.usage?.total_tokens) || 0,
+              usageSource: r.usage ? 'upstream' : 'none',
+              fallbackUsed: i > 0,
+              attempts: i + 1,
+            });
+            return sendJson(res, 200, {
+              ok: true,
+              aliasId,
+              usedProvider: c.provider.id,
+              usedModel: c.model,
+              fallbackUsed: i > 0,
+              latencyMs: r.latencyMs,
+              replyPreview: r.replyPreview,
+              attempts,
+            }, corsHeaders);
+          }
+          if (settings.enableFailover === false) break;
+        }
+        return sendJson(res, 200, {
+          ok: false,
+          aliasId,
+          error: attempts[attempts.length - 1]?.error || '全部上游目标均不可用',
+          attempts,
+        }, corsHeaders);
+      }
+
+      const aliasDeleteMatch = pathname.match(/^\/api\/aliases\/([^/]+)$/);
+      if (aliasDeleteMatch && method === 'DELETE') {
+        const id = decodeURIComponent(aliasDeleteMatch[1]);
+        const removed = deleteAlias(dataDir, id);
+        if (!removed) return sendJson(res, 404, { ok: false, error: `未找到别名: ${id}` }, corsHeaders);
+        return sendJson(res, 200, { ok: true, aliases: loadAliases(dataDir) }, corsHeaders);
+      }
+
+      // --- 账本与统计 ---
+      if (pathname === '/api/ledger' && method === 'GET') {
+        const data = queryLedger(dataDir, {
+          range: urlObj.searchParams.get('range') || '7d',
+          source: urlObj.searchParams.get('source') || '',
+          providerId: urlObj.searchParams.get('providerId') || '',
+          model: urlObj.searchParams.get('model') || '',
+          status: urlObj.searchParams.get('status') || '',
+          limit: urlObj.searchParams.get('limit') || 100,
+        });
+        return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
+      }
+
+      if (pathname === '/api/ledger' && method === 'DELETE') {
+        const removed = clearLedger(dataDir);
+        return sendJson(res, 200, { ok: true, removedFiles: removed }, corsHeaders);
+      }
+
+      // --- 网关设置与本地令牌 ---
+      if (pathname === '/api/settings' && method === 'GET') {
+        return sendJson(res, 200, { ok: true, settings: publicSettings(settings) }, corsHeaders);
+      }
+
+      if (pathname === '/api/settings' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const saved = updateSettings(dataDir, body);
+        return sendJson(res, 200, { ok: true, settings: publicSettings(saved) }, corsHeaders);
+      }
+
+      if (pathname === '/api/settings/tokens' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const label = String(body?.label ?? 'client').trim() || 'client';
+        const customToken = String(body?.token ?? '').trim();
+        const plainToken = customToken || `mh-${sanitizeId(label) || 'client'}-${randomBytes(12).toString('hex')}`;
+        const nextTokens = [...settings.localTokens, { label, token: plainToken }];
+        const saved = updateSettings(dataDir, { localTokens: nextTokens });
+        return sendJson(res, 200, {
+          ok: true,
+          created: { label, token: plainToken }, // 仅创建瞬间展示一次明文
+          settings: publicSettings(saved),
+        }, corsHeaders);
+      }
+
+      const tokenDelMatch = pathname.match(/^\/api\/settings\/tokens\/(\d+)$/);
+      if (tokenDelMatch && method === 'DELETE') {
+        const idx = Number(tokenDelMatch[1]);
+        const nextTokens = settings.localTokens.filter((_, i) => i !== idx);
+        const saved = updateSettings(dataDir, { localTokens: nextTokens });
+        return sendJson(res, 200, { ok: true, settings: publicSettings(saved) }, corsHeaders);
+      }
+
+      return sendJson(res, 404, { ok: false, error: `未知路由: ${method} ${pathname}` }, corsHeaders);
+    } catch (err) {
+      const code = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+      if (!res.headersSent) {
+        sendJson(res, code, { ok: false, error: err?.message || String(err) }, corsHeaders);
+      }
+    }
+  });
+
+  return {
+    server,
+    host,
+    port,
+    dataDir,
+    start() {
+      return new Promise((resolvePromise, rejectPromise) => {
+        server.once('error', rejectPromise);
+        server.listen(port, host, () => {
+          server.off('error', rejectPromise);
+          const addr = server.address();
+          const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+          resolvePromise({
+            host,
+            port: actualPort,
+            url: `http://${host}:${actualPort}`,
+            gatewayUrl: `http://${host}:${actualPort}/v1`,
+            dataDir,
+          });
+        });
+      });
+    },
+    stop() {
+      return new Promise((resolvePromise) => {
+        server.close(() => resolvePromise());
+      });
+    },
+  };
+}
