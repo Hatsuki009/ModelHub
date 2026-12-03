@@ -19,6 +19,7 @@ const state = {
   selectedWorkspaceKey: '',
   dshSyncStatus: null,
   qqBridgeStatus: null,
+  autostartStatus: null,
   bindingsAutoSynced: false,
 };
 
@@ -141,6 +142,7 @@ async function refreshAll() {
     renderConnect();
     renderSettings();
     populateLedgerFilters();
+    maybeShowOnboarding();
   } catch (err) {
     $('#health-badge').textContent = '● 离线';
     $('#health-badge').className = 'badge badge-danger';
@@ -1463,6 +1465,131 @@ function renderSettings() {
   }
 }
 
+async function refreshAutostartStatus() {
+  try {
+    state.autostartStatus = await api('/api/autostart/status');
+    renderAutostartCard();
+  } catch (err) {
+    $('#autostart-body').innerHTML = `<div class="empty-state" style="color:var(--danger)">加载失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderAutostartCard() {
+  const body = $('#autostart-body');
+  const st = state.autostartStatus;
+  if (!st) return;
+
+  const boot = st.boot || {};
+  const comp = st.companionShell || {};
+  const br = st.bridgeCompanion || {};
+  const brBadges = (br.scripts || [])
+    .map((s) => `<span class="badge ${s.hooked ? 'badge-ok' : 'badge-muted'}">${escapeHtml(s.name)}: ${s.hooked ? '已挂钩' : '未挂钩'}</span>`)
+    .join(' ');
+
+  body.innerHTML = `
+    <div class="switch-row" style="cursor:default;">
+      <div>
+        <strong>1. 系统开机静默自启</strong>
+        <span class="badge ${boot.enabled ? 'badge-ok' : 'badge-muted'}" style="margin-left:8px;">${boot.enabled ? '● 已开启' : '未开启'}</span>
+        <div class="muted small" style="margin-top:2px;">无黑框后台常驻运行，目标文件：<code>${escapeHtml(boot.filePath || '')}</code></div>
+      </div>
+      <button type="button" class="btn ${boot.enabled ? 'btn-danger-outline' : 'btn-primary'} btn-sm" id="btn-toggle-boot">
+        ${boot.enabled ? '关闭开机自启' : '开启开机自启'}
+      </button>
+    </div>
+
+    <div class="switch-row" style="cursor:default;flex-direction:column;align-items:stretch;gap:8px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div>
+          <strong>2. 终端 CLI 伴随启动（Codex / DSH / Claude 等）</strong>
+          <span class="badge ${comp.enabled ? 'badge-ok' : 'badge-muted'}" style="margin-left:8px;">${comp.enabled ? '● 已安装' : '未安装'}</span>
+          <div class="muted small" style="margin-top:2px;">在 PowerShell / Shell Profile 注入可无痕卸载的标记块；运行以下任一命令时自动静默确保 ModelHub 在线（新开终端生效）</div>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-install-comp">${comp.enabled ? '更新伴随命令' : '安装伴随钩子'}</button>
+          ${comp.enabled ? '<button type="button" class="btn btn-danger-outline btn-sm" id="btn-uninstall-comp">卸载钩子</button>' : ''}
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <span class="small muted">伴随命令（逗号分隔）：</span>
+        <input type="text" class="input mono-input" id="comp-commands-input" style="max-width:340px;" value="${escapeHtml((comp.commands || ['dsh', 'codex', 'claude']).join(', '))}" placeholder="dsh, codex, claude" />
+        <span class="small muted">也可手动用包装器：<code>node scripts/with-modelhub.mjs codex</code></span>
+      </div>
+    </div>
+
+    ${br.found ? `
+      <div class="switch-row" style="cursor:default;">
+        <div>
+          <strong>3. DSH / QQ-Bridge 启动脚本伴随挂钩</strong>
+          <span style="margin-left:8px;">${brBadges}</span>
+          <div class="muted small" style="margin-top:2px;">点击桌面 DSH / QQ-Bridge 图标启动时，0 延迟静默顺带拉起 ModelHub（写前自动备份，可一键无痕卸载）</div>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn ${br.enabled ? 'btn-secondary' : 'btn-primary'} btn-sm" id="btn-install-bridge-comp">${br.enabled ? '刷新挂钩' : '一键接入伴随'}</button>
+          ${br.enabled || br.partial ? '<button type="button" class="btn btn-danger-outline btn-sm" id="btn-uninstall-bridge-comp">移除挂钩</button>' : ''}
+        </div>
+      </div>
+    ` : ''}
+  `;
+
+  $('#btn-toggle-boot')?.addEventListener('click', async () => {
+    try {
+      state.autostartStatus = await api('/api/autostart/boot', {
+        method: 'POST',
+        body: { enabled: !boot.enabled },
+      });
+      renderAutostartCard();
+      toast(!boot.enabled ? '已开启系统开机静默自启' : '已关闭开机自启', 'ok');
+    } catch (err) { toast(err.message, 'err'); }
+  });
+
+  $('#btn-install-comp')?.addEventListener('click', async () => {
+    const raw = $('#comp-commands-input').value;
+    const commands = raw.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+    try {
+      state.autostartStatus = await api('/api/autostart/companion', {
+        method: 'POST',
+        body: { enabled: true, commands },
+      });
+      renderAutostartCard();
+      toast(`已为 ${commands.join(', ')} 安装伴随启动钩子（新开终端即可生效）`, 'ok');
+    } catch (err) { toast(err.message, 'err'); }
+  });
+
+  $('#btn-uninstall-comp')?.addEventListener('click', async () => {
+    try {
+      state.autostartStatus = await api('/api/autostart/companion', {
+        method: 'POST',
+        body: { enabled: false },
+      });
+      renderAutostartCard();
+      toast('已干净卸载 Shell 伴随启动钩子', 'ok');
+    } catch (err) { toast(err.message, 'err'); }
+  });
+
+  $('#btn-install-bridge-comp')?.addEventListener('click', async () => {
+    try {
+      state.autostartStatus = await api('/api/autostart/bridge', {
+        method: 'POST',
+        body: { enabled: true },
+      });
+      renderAutostartCard();
+      toast('已将 ModelHub 静默伴随启动接入 DSH / QQ-Bridge 启动脚本', 'ok');
+    } catch (err) { toast(err.message, 'err'); }
+  });
+
+  $('#btn-uninstall-bridge-comp')?.addEventListener('click', async () => {
+    try {
+      state.autostartStatus = await api('/api/autostart/bridge', {
+        method: 'POST',
+        body: { enabled: false },
+      });
+      renderAutostartCard();
+      toast('已从 DSH / QQ-Bridge 启动脚本移除伴随挂钩', 'ok');
+    } catch (err) { toast(err.message, 'err'); }
+  });
+}
+
 // ==================== 事件绑定 ====================
 function bindEvents() {
   // 标签切换
@@ -1474,6 +1601,7 @@ function bindEvents() {
       $(`#panel-${tab.dataset.tab}`).classList.add('active');
       if (tab.dataset.tab === 'ledger') refreshLedger();
       if (tab.dataset.tab === 'bindings') autoSyncBindingsOnOpen(true);
+      if (tab.dataset.tab === 'settings') refreshAutostartStatus();
     });
   });
 
@@ -1838,6 +1966,7 @@ function bindEvents() {
   });
 
   // 网关设置
+  $('#autostart-refresh-btn')?.addEventListener('click', refreshAutostartStatus);
   $('#settings-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
@@ -1887,7 +2016,80 @@ function bindEvents() {
   });
 }
 
+let onboardingShownThisLoad = false;
+
+async function maybeShowOnboarding() {
+  if (onboardingShownThisLoad) return;
+  if (state.settings?.onboardingDone === true) return;
+  onboardingShownThisLoad = true;
+  try {
+    const st = await api('/api/autostart/status');
+    state.autostartStatus = st;
+    // 如果已经配过开机自启或伴随启动，就不再打扰
+    if (st.boot?.enabled || st.companionShell?.enabled) {
+      await api('/api/settings', { method: 'POST', body: { onboardingDone: true } }).catch(() => {});
+      state.settings.onboardingDone = true;
+      return;
+    }
+    $('#ob-boot-chk').checked = true;
+    $('#ob-comp-chk').checked = true;
+    $('#ob-comp-cmds').value = (st.companionShell?.commands || ['dsh', 'codex', 'claude']).join(', ');
+    if (st.bridgeCompanion?.found) {
+      $('#ob-bridge-row').classList.remove('hidden');
+      $('#ob-bridge-chk').checked = true;
+    } else {
+      $('#ob-bridge-row').classList.add('hidden');
+    }
+    $('#onboarding-modal').classList.remove('hidden');
+  } catch {
+    // 探测失败不阻断正常使用
+  }
+}
+
+async function finishOnboarding(apply) {
+  const btn = $('#ob-apply-btn');
+  if (apply) {
+    btn.disabled = true;
+    btn.textContent = '正在应用...';
+  }
+  try {
+    const applied = [];
+    if (apply) {
+      if ($('#ob-boot-chk').checked) {
+        await api('/api/autostart/boot', { method: 'POST', body: { enabled: true } });
+        applied.push('开机自启');
+      }
+      if ($('#ob-comp-chk').checked) {
+        const cmds = $('#ob-comp-cmds').value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+        if (cmds.length) {
+          await api('/api/autostart/companion', { method: 'POST', body: { enabled: true, commands: cmds } });
+          applied.push(`伴随启动(${cmds.join('/')})`);
+        }
+      }
+      if (!$('#ob-bridge-row').classList.contains('hidden') && $('#ob-bridge-chk').checked) {
+        await api('/api/autostart/bridge', { method: 'POST', body: { enabled: true } });
+        applied.push('DSH启动脚本伴随');
+      }
+    }
+    await api('/api/settings', { method: 'POST', body: { onboardingDone: true } });
+    state.settings.onboardingDone = true;
+    $('#onboarding-modal').classList.add('hidden');
+    if (applied.length) {
+      toast(`首次向导配置完成：已开启 ${applied.join('、')}`, 'ok');
+    }
+    refreshAutostartStatus();
+  } catch (err) {
+    toast(`配置失败：${err.message}`, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '✨ 应用所选并开始使用';
+  }
+}
+
 bindEvents();
+$('#ob-close-btn')?.addEventListener('click', () => finishOnboarding(false));
+$('#ob-skip-btn')?.addEventListener('click', () => finishOnboarding(false));
+$('#ob-apply-btn')?.addEventListener('click', () => finishOnboarding(true));
 refreshAll().then(() => {
   // 打开页面即自动后台同步本机 DSH 会话当前模型与接入状态
   autoSyncBindingsOnOpen(true);

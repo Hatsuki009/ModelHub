@@ -5,6 +5,7 @@ export const DEFAULT_PORT = 3738;
 
 export const DEFAULT_SETTINGS = {
   schema: 1,
+  onboardingDone: false,
   requireLocalToken: false,
   localTokens: [],
   defaultTimeoutMs: 90000,

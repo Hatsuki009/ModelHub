@@ -312,6 +312,7 @@ export function normalizeSettings(raw) {
 
   return {
     schema: 1,
+    onboardingDone: Boolean(merged.onboardingDone),
     requireLocalToken: Boolean(merged.requireLocalToken),
     localTokens,
     defaultTimeoutMs: Number.isFinite(Number(merged.defaultTimeoutMs)) && Number(merged.defaultTimeoutMs) >= 1000

@@ -327,6 +327,17 @@
             <div id="tokens-list" class="tokens-list"></div>
           </div>
         </div>
+
+        <div class="card" style="margin-top:14px;" id="autostart-card">
+          <div class="card-title-row">
+            <h3>🚀 开机自启与伴随启动（DSH / Codex / Claude 等）</h3>
+            <button class="btn-chip" id="autostart-refresh-btn" type="button">↻ 刷新状态</button>
+          </div>
+          <p class="muted small" style="margin:6px 0 12px">支持无黑框开机静默自启，以及在终端运行 <code>dsh</code> / <code>codex</code> / <code>claude</code> 或点击 DSH 桌面图标时自动静默伴随拉起 ModelHub。</p>
+          <div id="autostart-body" class="settings-form">
+            <div class="empty-state">正在加载启动状态...</div>
+          </div>
+        </div>
       </section>
     </main>
   </div>
@@ -506,6 +517,53 @@
           <div class="spacer"></div>
           <button class="btn btn-secondary" id="dsh-cancel-btn" type="button">取消</button>
           <button class="btn btn-primary" id="dsh-apply-btn" type="button" disabled>一键导入所选</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 弹窗：首次使用启动向导（开机自启 / 伴随启动） ==================== -->
+  <div class="modal-backdrop hidden" id="onboarding-modal">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3>✨ 欢迎使用 ModelHub · 首次启动向导</h3>
+          <div class="muted small">推荐选配「开机自启」或「伴随启动」，让你在 DSH / Codex / Cursor 里随时无感直连本地网关（之后随时可在「⚙️ 网关设置」更改）。</div>
+        </div>
+        <button class="icon-btn" id="ob-close-btn" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="switch-row">
+          <div>
+            <strong>🚀 开启系统开机静默自启（推荐）</strong>
+            <div class="muted small">系统登录时在后台无黑框拉起 ModelHub，不弹窗口、防重复启动</div>
+          </div>
+          <input type="checkbox" id="ob-boot-chk" checked />
+        </label>
+
+        <div class="switch-row" style="cursor:default;flex-direction:column;align-items:stretch;gap:8px;">
+          <label style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;">
+            <div>
+              <strong>🔗 开启终端 CLI 伴随启动（Codex / DSH / Claude 等）</strong>
+              <div class="muted small">在终端执行下方任一命令时自动静默确保 ModelHub 在线（可随时一键无痕卸载）</div>
+            </div>
+            <input type="checkbox" id="ob-comp-chk" checked />
+          </label>
+          <input type="text" class="input mono-input" id="ob-comp-cmds" value="dsh, codex, claude" placeholder="逗号分隔命令名，如 dsh, codex, claude" />
+        </div>
+
+        <label class="switch-row hidden" id="ob-bridge-row">
+          <div>
+            <strong>💬 接入本机 DSH / QQ-Bridge 启动脚本伴随启动</strong>
+            <div class="muted small">点击桌面 DSH 启动图标时顺带静默拉起 ModelHub（自动备份原脚本）</div>
+          </div>
+          <input type="checkbox" id="ob-bridge-chk" checked />
+        </label>
+
+        <div class="modal-footer">
+          <button class="btn btn-secondary" id="ob-skip-btn" type="button">跳过，稍后再配</button>
+          <div class="spacer"></div>
+          <button class="btn btn-primary" id="ob-apply-btn" type="button">✨ 应用所选并开始使用</button>
         </div>
       </div>
     </div>

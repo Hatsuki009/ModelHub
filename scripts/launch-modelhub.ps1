@@ -41,7 +41,7 @@ if (-not $nodeCmd) {
 
 # 另起一个最小化窗口常驻跑网关服务，方便需要时查看日志或关闭
 $proc = Start-Process -FilePath $nodeCmd `
-  -ArgumentList @("bin/modelhub.mjs", "--host", $BindHost, "--port", "$Port") `
+  -ArgumentList @("bin/modelhub.mjs", "--host", $BindHost, "--port", "$Port", "--no-open") `
   -WorkingDirectory $RepoRoot `
   -WindowStyle Minimized `
   -PassThru

@@ -66,14 +66,23 @@ npm start
 node bin/modelhub.mjs --host 127.0.0.1 --port 3738 --data-dir ./data
 ```
 
-**Windows 一键启动与桌面快捷方式：**
+**Windows 一键启动、开机自启与桌面快捷方式：**
 ```powershell
-# 防重复启动，已运行则直接打开浏览器管理界面
+# 首次运行 npm start 或本脚本会自动打开浏览器并弹出「开机自启 / 伴随启动」图形化向导
 powershell -ExecutionPolicy Bypass -File .\scripts\launch-modelhub.ps1
 
 # 在桌面生成「ModelHub 网关」一键快捷方式 (.lnk)
 powershell -ExecutionPolicy Bypass -File .\scripts\create-shortcut.ps1
 ```
+
+**开机自启与伴随启动（DSH / Codex / Claude 等）：**
+- **图形化配置（推荐）**：首次打开 `http://127.0.0.1:3738` 会自动弹出启动向导；之后随时可在 **「⚙️ 网关设置 → 🚀 开机自启与伴随启动」** 中一键开关。
+- **命令行管理（跨平台）**：
+  ```bash
+  node scripts/setup-autostart.mjs enable-boot                 # 开启无黑框开机静默自启
+  node scripts/setup-autostart.mjs enable-companion dsh,codex  # 终端运行 dsh/codex 时自动伴随拉起 ModelHub
+  node scripts/with-modelhub.mjs codex                         # 单次伴随包装任意 CLI 命令
+  ```
 
 启动后访问：
 - 可视化管理台：`http://127.0.0.1:3738`

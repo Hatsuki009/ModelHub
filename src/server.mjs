@@ -49,6 +49,15 @@ import {
   restoreQqBridge,
   takeoverQqBridge,
 } from './qq-bridge-sync.mjs';
+import {
+  disableBootAutostart,
+  enableBootAutostart,
+  getAllStartupStatus,
+  installBridgeCompanion,
+  installCompanionShell,
+  uninstallBridgeCompanion,
+  uninstallCompanionShell,
+} from './autostart.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..');
@@ -473,6 +482,35 @@ export function createModelHubServer(opts = {}) {
           dataDir,
         });
         return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
+      }
+
+      // --- 开机自启与伴随启动管理 ---
+      if (pathname === '/api/autostart/status' && method === 'GET') {
+        return sendJson(res, 200, { ok: true, ...getAllStartupStatus() }, corsHeaders);
+      }
+
+      if (pathname === '/api/autostart/boot' && method === 'POST') {
+        const body = await readJsonBody(req);
+        if (body?.enabled) enableBootAutostart();
+        else disableBootAutostart();
+        return sendJson(res, 200, { ok: true, ...getAllStartupStatus() }, corsHeaders);
+      }
+
+      if (pathname === '/api/autostart/companion' && method === 'POST') {
+        const body = await readJsonBody(req);
+        if (body?.enabled) {
+          installCompanionShell({ commands: Array.isArray(body?.commands) ? body.commands : undefined });
+        } else {
+          uninstallCompanionShell();
+        }
+        return sendJson(res, 200, { ok: true, ...getAllStartupStatus() }, corsHeaders);
+      }
+
+      if (pathname === '/api/autostart/bridge' && method === 'POST') {
+        const body = await readJsonBody(req);
+        if (body?.enabled) installBridgeCompanion();
+        else uninstallBridgeCompanion();
+        return sendJson(res, 200, { ok: true, ...getAllStartupStatus() }, corsHeaders);
       }
 
       // --- 供应商管理 ---
