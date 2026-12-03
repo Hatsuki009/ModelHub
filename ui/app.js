@@ -17,6 +17,9 @@ const state = {
   bindings: { clients: [] },
   selectedClientId: '',
   selectedWorkspaceKey: '',
+  dshSyncStatus: null,
+  qqBridgeStatus: null,
+  bindingsAutoSynced: false,
 };
 
 const TEMPLATES = {
@@ -133,6 +136,8 @@ async function refreshAll() {
     renderProviders();
     renderAliases();
     renderBindings();
+    renderDshSyncBar();
+    renderQqBridgeBar();
     renderConnect();
     renderSettings();
     populateLedgerFilters();
@@ -666,6 +671,226 @@ function inheritBadgeHtml(inheritedFrom, effectiveModel) {
   return `<span class="badge badge-muted">${escapeHtml(effectiveModel)}</span>`;
 }
 
+function renderDshSyncBar() {
+  const bar = $('#dsh-sync-bar');
+  const st = state.dshSyncStatus;
+  if (!st || !st.dshFound) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+  const llmProfiles = (st.profiles || []).filter((p) => p.hasLlm);
+  const badges = llmProfiles.map((p) => (
+    `<span class="badge ${p.hasModelHub ? 'badge-ok' : 'badge-warn'}">${escapeHtml(p.name)}: ${p.hasModelHub ? '已接入 modelhub' : '未接入'}</span>`
+  )).join(' ');
+  bar.innerHTML = `
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <strong>DSH 安全只读观测模式（绝不改写 DSH 会话原文件）：</strong>
+      ${badges || '<span class="muted">未发现含 llm-pi-ai 的 Profile</span>'}
+      <span class="badge ${st.hasModelHubKey ? 'badge-ok' : 'badge-muted'}">凭据 ${st.hasModelHubKey ? '已就绪' : '待写入'}</span>
+    </div>
+    <span class="muted">QQ 活跃会话在发消息时由 <code>qq-bridge</code> 通过 DSH 官方接口自动热切换；普通 DSH 会话请在 DSH 内选择 <code>modelhub/别名</code></span>
+  `;
+}
+
+function renderQqBridgeBar() {
+  const bar = $('#qq-bridge-bar');
+  const q = state.qqBridgeStatus;
+  if (!q || !q.found) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+  bar.className = 'card qq-bar-wrap';
+
+  const chainPreview = (q.dsh?.channelChain || [])
+    .map((c) => `${c.provider}/${c.model}`)
+    .join(' → ');
+  const bridgeTarget = q.dsh?.provider && q.dsh?.model
+    ? `${q.dsh.provider}/${q.dsh.model}`
+    : '';
+  const activeSessions = q.activeSessions || [];
+
+  const sessionsHtml = activeSessions.length
+    ? `<div class="qq-active-list">
+        ${activeSessions.map((s) => {
+          const isChat = s.kind === 'private' || s.kind === 'group';
+          const matchesBridge = Boolean(bridgeTarget && s.currentModel && s.currentModel === bridgeTarget);
+          const cls = isChat ? (matchesBridge ? 'synced' : 'mismatch') : '';
+          const statusBadge = isChat
+            ? (matchesBridge
+              ? '<span class="badge badge-ok">✓ 与桥接配置对应</span>'
+              : '<span class="badge badge-warn">≠ 与桥接配置不一致</span>')
+            : '<span class="badge badge-muted">辅助 Agent</span>';
+          const shortSid = s.sessionId.length > 22 ? `${s.sessionId.slice(0, 18)}…` : s.sessionId;
+          const upstreamHint = s.resolvedUpstream
+            ? ` → 主路线 <code>${escapeHtml(s.resolvedUpstream)}</code>`
+            : '';
+          return `
+            <div class="qq-active-item ${cls}">
+              <div class="qq-active-top">
+                <strong>💬 ${escapeHtml(s.label)}</strong>
+                ${statusBadge}
+              </div>
+              <div class="muted" style="font-size:11px;font-family:var(--mono)">
+                DSH 会话：${escapeHtml(shortSid)}
+              </div>
+              <div style="font-size:12px;">
+                当前使用模型：<code>${escapeHtml(s.currentModel || '未记录')}</code>${upstreamHint}
+              </div>
+              <div style="display:flex;gap:6px;margin-top:2px;flex-wrap:wrap;">
+                ${s.workspaceKey
+                  ? `<button type="button" class="btn-chip qq-locate-btn" data-ws="${escapeHtml(s.workspaceKey)}" data-sid="${escapeHtml(s.sessionId)}">定位到三栏</button>`
+                  : ''}
+                ${isChat && !matchesBridge && q.managedByHub && s.workspaceKey
+                  ? `<button type="button" class="btn-chip qq-align-sess-btn" data-ws="${escapeHtml(s.workspaceKey)}" data-sid="${escapeHtml(s.sessionId)}">在 ModelHub 绑定为 ${escapeHtml(q.activeAlias || 'qq-chat')}</button>`
+                  : ''}
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>`
+    : '';
+
+  bar.innerHTML = `
+    <div class="qq-bar-head">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <strong>💬 QQ-Bridge 模型线路托管：</strong>
+        ${q.managedByHub
+          ? `<span class="badge badge-ok">✓ 桥接已托管 · modelhub/${escapeHtml(q.activeAlias || 'qq-chat')}</span>`
+          : `<span class="badge badge-warn">未托管（桥接当前：${escapeHtml(bridgeTarget || '-')}）</span>`}
+        <span class="muted">线路链：<code>${escapeHtml(chainPreview || '空')}</code></span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        <button type="button" class="btn-chip" id="qq-refresh-btn">↻ 刷新活跃会话</button>
+        ${q.aliasExists
+          ? `<button type="button" class="btn-chip" id="qq-edit-alias-btn">✏️ 编辑 ${escapeHtml(q.activeAlias || 'qq-chat')} 主备链</button>`
+          : ''}
+        <button type="button" class="btn btn-primary btn-sm" id="qq-takeover-btn">${q.managedByHub ? '🔄 刷新托管配置' : '🚀 一键托管到 ModelHub'}</button>
+        ${q.hasBackup
+          ? `<button type="button" class="btn btn-secondary btn-sm" id="qq-restore-btn">↩️ 一键还原原配置</button>`
+          : ''}
+      </div>
+    </div>
+    ${sessionsHtml}
+  `;
+
+  $('#qq-refresh-btn')?.addEventListener('click', async () => {
+    try {
+      state.qqBridgeStatus = await api('/api/qq-bridge/status');
+      renderQqBridgeBar();
+      renderBindings();
+      toast('已刷新 QQ 活跃会话当前模型', 'ok');
+    } catch (err) { toast(err.message, 'err'); }
+  });
+
+  bar.querySelectorAll('.qq-locate-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.selectedClientId = 'dsh';
+      state.selectedWorkspaceKey = btn.dataset.ws;
+      $('#bind-sess-search').value = btn.dataset.sid;
+      renderBindings();
+      toast(`已定位到 DSH 会话 ${btn.dataset.sid.slice(0, 18)}…`, 'ok');
+    });
+  });
+
+  bar.querySelectorAll('.qq-align-sess-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const ws = btn.dataset.ws;
+      const sid = btn.dataset.sid;
+      const alias = q.activeAlias || 'qq-chat';
+      btn.disabled = true;
+      btn.textContent = '对齐中...';
+      try {
+        const res = await api('/api/bindings/sessions', {
+          method: 'POST',
+          body: { clientId: 'dsh', workspaceKey: ws, sessionKey: sid, defaultModel: alias },
+        });
+        state.bindings = res.bindings;
+        state.qqBridgeStatus = await api('/api/qq-bridge/status');
+        renderQqBridgeBar();
+        renderBindings();
+        toast(`已在 ModelHub 将该 QQ 会话绑定为 ${alias}（下条 QQ 消息将由 qq-bridge 通过 DSH 官方接口自动热切换，不改动任何原文件）`, 'ok');
+      } catch (err) {
+        toast(`保存失败：${err.message}`, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+
+  const editBtn = $('#qq-edit-alias-btn');
+  if (editBtn) {
+    editBtn.addEventListener('click', () => openAliasModal(q.activeAlias || 'qq-chat'));
+  }
+
+  const takeBtn = $('#qq-takeover-btn');
+  if (takeBtn) {
+    takeBtn.addEventListener('click', async () => {
+      if (!confirm('将把 qq-bridge 的模型线路托管到 ModelHub 逻辑别名「qq-chat」（保留 deepseek-account 终极兜底，写前自动备份 config.json.bak-before-modelhub，并同步注册 DSH 的 modelhub 供应商）。确定执行？')) return;
+      takeBtn.disabled = true;
+      takeBtn.textContent = '托管中...';
+      try {
+        const res = await api('/api/qq-bridge/takeover', {
+          method: 'POST',
+          body: { aliasId: q.activeAlias || 'qq-chat' },
+        });
+        state.qqBridgeStatus = res.status;
+        await refreshAll();
+        const warn = res.missingProviders?.length
+          ? `（提示：请确保以下供应商已在 ModelHub 启用：${res.missingProviders.join(', ')}）`
+          : '';
+        toast(`QQ-Bridge 已托管至 modelhub/${res.alias?.id || 'qq-chat'}！重启一次 DSH 与 qq-bridge 后以后即可在页面热切换${warn}`, 'ok');
+      } catch (err) {
+        toast(`托管失败：${err.message}`, 'err');
+      } finally {
+        takeBtn.disabled = false;
+        takeBtn.textContent = q.managedByHub ? '🔄 刷新托管配置' : '🚀 一键托管到 ModelHub';
+      }
+    });
+  }
+
+  const restoreBtn = $('#qq-restore-btn');
+  if (restoreBtn) {
+    restoreBtn.addEventListener('click', async () => {
+      if (!confirm('确定将 qq-bridge/config.json 还原回托管前的原始备份吗？')) return;
+      try {
+        const res = await api('/api/qq-bridge/restore', { method: 'POST', body: {} });
+        state.qqBridgeStatus = res.status;
+        renderQqBridgeBar();
+        toast('已无损还原 qq-bridge/config.json，重启 qq-bridge 后恢复原配置', 'ok');
+      } catch (err) {
+        toast(`还原失败：${err.message}`, 'err');
+      }
+    });
+  }
+}
+
+async function autoSyncBindingsOnOpen(silent = true) {
+  try {
+    const [disc, st, qq] = await Promise.all([
+      api('/api/bindings/discover', {
+        method: 'POST',
+        body: { includeTemp: $('#bind-include-temp')?.checked || false },
+      }),
+      api('/api/dsh/sync/status').catch(() => null),
+      api('/api/qq-bridge/status').catch(() => null),
+    ]);
+    state.bindings = { clients: disc.clients || [] };
+    if (st) state.dshSyncStatus = st;
+    if (qq) state.qqBridgeStatus = qq;
+    state.bindingsAutoSynced = true;
+    renderBindings();
+    renderDshSyncBar();
+    renderQqBridgeBar();
+    if (!silent) {
+      toast(`已同步本机最新会话（新增 ${disc.discoveredWorkspaces} 工作区 / ${disc.discoveredSessions} 会话）`, 'ok');
+    }
+  } catch (err) {
+    if (!silent) toast(`同步失败：${err.message}`, 'err');
+  }
+}
+
 function renderBindings() {
   const clients = state.bindings?.clients || [];
   $('#bind-client-count').textContent = `${clients.length} 个客户端`;
@@ -816,7 +1041,12 @@ function renderBindings() {
             },
           });
           state.bindings = res.bindings;
-          toast('工作区默认模型已更新，未单独指定的会话已自动跟随', 'ok');
+          toast(
+            activeClient.id === 'dsh'
+              ? '工作区默认模型已保存（未改动任何 DSH 原文件；QQ 活跃会话将在下条消息自动热切换）'
+              : '工作区默认模型已更新，未单独指定的会话已自动跟随',
+            'ok',
+          );
           renderBindings();
         } catch (err) { toast(err.message, 'err'); }
       });
@@ -856,7 +1086,10 @@ function renderBindings() {
     const wsEffText = activeWs.effectiveModel
       ? `<code>${escapeHtml(activeWs.effectiveModel)}</code>（${activeWs.inheritedFrom === 'workspace' ? '来自工作区设置' : '继承自客户端设置'}）`
       : '未指定（沿用客户端请求原模型）';
-    bannerEl.innerHTML = `当前工作区默认生效模型：${wsEffText} —— 下方所有设为「跟随工作区」的会话将自动按此运行。`;
+    bannerEl.innerHTML = `
+      <div>当前工作区生效模型：${wsEffText}</div>
+      <span class="muted small">不修改 DSH 会话原文件 · QQ 活跃会话下条消息自动通过官方接口热同步</span>
+    `;
   } else {
     bannerEl.classList.add('hidden');
   }
@@ -870,16 +1103,46 @@ function renderBindings() {
     const wsFollowLabel = activeWs.effectiveModel
       ? `跟随工作区（${activeWs.effectiveModel}）`
       : '跟随工作区（未指定）';
+    const isDsh = activeClient?.id === 'dsh';
+    const aliasIdSet = new Set((state.aliases || []).filter((a) => a.enabled !== false).map((a) => a.id));
 
-    sessListEl.innerHTML = sessFiltered.map((s) => {
+    const expectedDshModelFor = (eff) => {
+      if (!eff) return '';
+      const clean = eff.startsWith('modelhub/') ? eff.slice('modelhub/'.length) : eff;
+      return `modelhub/${clean}`;
+    };
+
+    const qqActiveMap = new Map((state.qqBridgeStatus?.activeSessions || []).map((a) => [a.sessionId, a]));
+    const sessOrdered = [...sessFiltered].sort((a, b) => {
+      const qa = qqActiveMap.has(a.sessionKey) ? 0 : 1;
+      const qb = qqActiveMap.has(b.sessionKey) ? 0 : 1;
+      return qa - qb;
+    });
+
+    sessListEl.innerHTML = sessOrdered.map((s) => {
       const timeStr = String(s.lastSeenAt || s.updatedAt || '').replace('T', ' ').slice(5, 16);
+      const qqTag = qqActiveMap.get(s.sessionKey);
+      const expected = expectedDshModelFor(s.effectiveModel);
+      const synced = Boolean(expected && s.clientModel && s.clientModel === expected);
+      let clientCurBadge = '<span>DSH 当前：未记录</span>';
+      if (synced) {
+        clientCurBadge = `<span class="badge badge-ok">✓ 与 DSH 已一致 · ${escapeHtml(s.clientModel)}</span>`;
+      } else if (expected && s.clientModel && s.clientModel !== expected) {
+        clientCurBadge = `<span class="badge badge-warn">≠ DSH 当前：${escapeHtml(s.clientModel)}</span>`;
+      } else if (s.clientModel) {
+        clientCurBadge = `<span>DSH 当前：<code>${escapeHtml(s.clientModel)}</code></span>`;
+      }
+
       return `
-        <div class="cascade-item" style="cursor:default;">
+        <div class="cascade-item" style="cursor:default;${qqTag ? 'border-color:#60a5fa;background:#eff6ff;' : ''}">
           <div class="cascade-item-top">
-            <span class="cascade-item-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</span>
+            <span class="cascade-item-title" title="${escapeHtml(s.title)}">${qqTag ? `<span class="badge badge-primary" style="margin-right:6px;">💬 ${escapeHtml(qqTag.label)}</span>` : ''}${escapeHtml(s.title)}</span>
             ${inheritBadgeHtml(s.inheritedFrom, s.effectiveModel)}
           </div>
           <div class="cascade-item-path">${escapeHtml(s.sessionKey)}${timeStr ? ` · ${escapeHtml(timeStr)}` : ''}</div>
+          <div class="client-cur-row">
+            <div>${clientCurBadge}</div>
+          </div>
           <div class="cascade-item-ctrl">
             <select class="select cascade-select bind-sess-model" data-sess-key="${escapeHtml(s.sessionKey)}" title="为该会话单独指定模型或跟随工作区">
               ${buildModelSelectOptions(s.defaultModel, wsFollowLabel)}
@@ -906,7 +1169,12 @@ function renderBindings() {
             },
           });
           state.bindings = res.bindings;
-          toast(sel.value ? `会话已单独指定为 ${sel.value}` : '会话已恢复跟随工作区默认', 'ok');
+          toast(
+            sel.value
+              ? `会话模型已保存为 ${sel.value}（不改动 DSH 原文件；QQ 活跃会话将在下条消息自动热同步）`
+              : '会话已恢复跟随工作区默认',
+            'ok',
+          );
           renderBindings();
         } catch (err) { toast(err.message, 'err'); }
       });
@@ -925,7 +1193,7 @@ function renderBindings() {
             },
           });
           state.bindings = res.bindings;
-          toast('会话已恢复按工作区默认', 'ok');
+          toast('会话已恢复按工作区默认（不改动 DSH 原文件）', 'ok');
           renderBindings();
         } catch (err) { toast(err.message, 'err'); }
       });
@@ -1200,6 +1468,7 @@ function bindEvents() {
       tab.classList.add('active');
       $(`#panel-${tab.dataset.tab}`).classList.add('active');
       if (tab.dataset.tab === 'ledger') refreshLedger();
+      if (tab.dataset.tab === 'bindings') autoSyncBindingsOnOpen(true);
     });
   });
 
@@ -1433,17 +1702,55 @@ function bindEvents() {
     const btn = $('#bind-discover-btn');
     const old = btn.textContent;
     btn.disabled = true;
-    btn.textContent = '扫描中...';
+    btn.textContent = '同步中...';
     try {
-      const res = await api('/api/bindings/discover', {
+      await autoSyncBindingsOnOpen(false);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  });
+
+  $('#bind-pull-dsh-btn').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/dsh/sync/pull-models', {
         method: 'POST',
-        body: { includeTemp: $('#bind-include-temp').checked },
+        body: {
+          clientId: state.selectedClientId || 'dsh',
+          workspaceKey: state.selectedWorkspaceKey || '',
+          onlyEmpty: true,
+        },
       });
       state.bindings = { clients: res.clients || [] };
       renderBindings();
-      toast(`扫描完成：新发现 ${res.discoveredWorkspaces} 个工作区、${res.discoveredSessions} 个会话`, 'ok');
+      toast(`已将 ${res.updated} 条未设定的会话拉齐为 DSH 当前使用模型`, 'ok');
     } catch (err) {
-      toast(`扫描失败：${err.message}`, 'err');
+      toast(`拉齐失败：${err.message}`, 'err');
+    }
+  });
+
+  $('#dsh-register-btn').addEventListener('click', async () => {
+    if (!confirm('将在本机 DSH 的各 Profile (cordis.patch.yml) 与 .credentials.yaml 中注册/更新「modelhub」本地统一网关供应商（写前自动创建时间戳备份，绝不改动你原有其他供应商）。确定继续？')) return;
+    const btn = $('#dsh-register-btn');
+    const old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '接入中...';
+    try {
+      const res = await api('/api/dsh/sync/register-provider', {
+        method: 'POST',
+        body: {},
+      });
+      state.dshSyncStatus = res.status;
+      renderDshSyncBar();
+      const changedList = (res.updated || []).filter((u) => u.changed).map((u) => u.name);
+      toast(
+        changedList.length
+          ? `已接入 DSH Profile：${changedList.join(', ')}（暴露 ${res.modelCount} 个路由模型，重启 DSH 后即可选择 ModelHub）`
+          : `所有 DSH Profile 均已最新（共 ${res.modelCount} 个路由模型）`,
+        'ok',
+      );
+    } catch (err) {
+      toast(`接入失败：${err.message}`, 'err');
     } finally {
       btn.disabled = false;
       btn.textContent = old;
@@ -1576,4 +1883,7 @@ function bindEvents() {
 }
 
 bindEvents();
-refreshAll();
+refreshAll().then(() => {
+  // 打开页面即自动后台同步本机 DSH 会话当前模型与接入状态
+  autoSyncBindingsOnOpen(true);
+});

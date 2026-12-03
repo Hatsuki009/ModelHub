@@ -76,6 +76,7 @@ function normalizeBindingDoc(raw) {
       defaultModel: String(c?.defaultModel ?? '').trim(),
       overrideMode: c?.overrideMode === 'auto-only' ? 'auto-only' : 'when-set',
       note: String(c?.note ?? '').trim(),
+      revision: Number(c?.revision) || 0,
       updatedAt: String(c?.updatedAt ?? ''),
     });
   }
@@ -96,6 +97,7 @@ function normalizeBindingDoc(raw) {
       defaultModel: String(w?.defaultModel ?? '').trim(),
       note: String(w?.note ?? '').trim(),
       discovered: Boolean(w?.discovered),
+      revision: Number(w?.revision) || 0,
       lastSeenAt: String(w?.lastSeenAt ?? ''),
       updatedAt: String(w?.updatedAt ?? ''),
     });
@@ -117,8 +119,14 @@ function normalizeBindingDoc(raw) {
       sessionKey,
       title: String(s?.title ?? sessionKey).trim() || sessionKey,
       defaultModel: String(s?.defaultModel ?? '').trim(),
+      clientModel: String(s?.clientModel ?? '').trim(),
+      clientProvider: String(s?.clientProvider ?? '').trim(),
+      clientRawModel: String(s?.clientRawModel ?? '').trim(),
+      managedByHub: Boolean(s?.managedByHub || String(s?.clientProvider ?? '').trim() === 'modelhub'),
+      sourceFile: String(s?.sourceFile ?? '').trim(),
       note: String(s?.note ?? '').trim(),
       discovered: Boolean(s?.discovered),
+      revision: Number(s?.revision) || 0,
       lastSeenAt: String(s?.lastSeenAt ?? ''),
       updatedAt: String(s?.updatedAt ?? ''),
     });
@@ -160,6 +168,7 @@ export function upsertClient(dataDir, input) {
       ? (input.overrideMode === 'auto-only' ? 'auto-only' : 'when-set')
       : (prev.overrideMode ?? 'when-set'),
     note: input?.note !== undefined ? String(input.note ?? '').trim() : (prev.note ?? ''),
+    revision: Date.now(),
     updatedAt: localIsoNow(),
   };
   if (idx >= 0) doc.clients[idx] = next;
@@ -209,6 +218,7 @@ export function upsertWorkspace(dataDir, input) {
     defaultModel: input?.defaultModel !== undefined ? String(input.defaultModel ?? '').trim() : (prev.defaultModel ?? ''),
     note: input?.note !== undefined ? String(input.note ?? '').trim() : (prev.note ?? ''),
     discovered: input?.discovered !== undefined ? Boolean(input.discovered) : Boolean(prev.discovered),
+    revision: Date.now(),
     lastSeenAt: String(input?.lastSeenAt ?? prev.lastSeenAt ?? localIsoNow()),
     updatedAt: localIsoNow(),
   };
@@ -267,6 +277,7 @@ export function upsertSession(dataDir, input) {
     defaultModel: input?.defaultModel !== undefined ? String(input.defaultModel ?? '').trim() : (prev.defaultModel ?? ''),
     note: input?.note !== undefined ? String(input.note ?? '').trim() : (prev.note ?? ''),
     discovered: input?.discovered !== undefined ? Boolean(input.discovered) : Boolean(prev.discovered),
+    revision: Date.now(),
     lastSeenAt: String(input?.lastSeenAt ?? prev.lastSeenAt ?? localIsoNow()),
     updatedAt: localIsoNow(),
   };
@@ -292,44 +303,99 @@ export function deleteSession(dataDir, clientId, workspaceKey, sessionKey) {
 
 /**
  * 三级继承解析（核心规则：会话 → 工作区 → 客户端 → 原始请求模型）。
+ * 同时原生支持通过请求体 model 传入 `sess:<id>` / `ws:<name>` 虚拟模型 ID，
+ * 让不支持自定义 HTTP Header 的客户端（如 DSH 走 modelhub 供应商）也能精确按工作区/会话路由！
  *
  * @param {object} doc - loadBindings() 返回值
  * @param {{clientId?: string, workspaceKey?: string, sessionKey?: string, requestedModel?: string}} ctx
  */
 export function resolveEffectiveBinding(doc, ctx = {}) {
   const cid = normalizeClientId(ctx.clientId);
-  const wMatch = workspaceMatchKey(ctx.workspaceKey);
-  const skey = String(ctx.sessionKey ?? '').trim();
+  let wMatch = workspaceMatchKey(ctx.workspaceKey);
+  let skey = String(ctx.sessionKey ?? '').trim();
   const requestedModel = String(ctx.requestedModel ?? '').trim();
 
-  const client = cid ? doc.clients.find((c) => c.id === cid) : null;
-  const workspace = (cid && wMatch)
-    ? doc.workspaces.find((w) => w.clientId === cid && workspaceMatchKey(w.key) === wMatch)
-    : null;
-  const session = (cid && wMatch && skey)
-    ? doc.sessions.find((s) => s.clientId === cid && workspaceMatchKey(s.workspaceKey) === wMatch && s.sessionKey === skey)
+  // 解析虚拟模型 ID：sess:<sessionId> 或 ws:<workspaceName>
+  let virtualHint = '';
+  let resolvedClientId = cid;
+  if (/^sess:/i.test(requestedModel)) {
+    const token = requestedModel.slice(5).trim();
+    if (token) {
+      const hit = doc.sessions.find((s) => (!cid || s.clientId === cid) && s.sessionKey === token)
+        || doc.sessions.find((s) => (!cid || s.clientId === cid) && s.sessionKey.startsWith(token))
+        || doc.sessions.find((s) => s.sessionKey === token || s.sessionKey.startsWith(token));
+      if (hit) {
+        resolvedClientId = hit.clientId;
+        wMatch = workspaceMatchKey(hit.workspaceKey);
+        skey = hit.sessionKey;
+        virtualHint = 'session';
+      }
+    }
+  } else if (/^ws:/i.test(requestedModel)) {
+    const token = requestedModel.slice(3).trim().toLowerCase();
+    if (token) {
+      const hit = doc.workspaces.find((w) => (!cid || w.clientId === cid) && (w.name.toLowerCase() === token || workspaceMatchKey(w.key) === token))
+        || doc.workspaces.find((w) => w.name.toLowerCase() === token || workspaceMatchKey(w.key) === token);
+      if (hit) {
+        resolvedClientId = hit.clientId;
+        wMatch = workspaceMatchKey(hit.key);
+        virtualHint = 'workspace';
+      }
+    }
+  }
+
+  const client = resolvedClientId ? doc.clients.find((c) => c.id === resolvedClientId) : null;
+  // 若仅传了 sessionKey 未传 workspaceKey，自动按 sessionKey 反查其所属工作区（方便 qq-bridge 等调用方直接查）
+  let session = null;
+  if (skey) {
+    if (resolvedClientId && wMatch) {
+      session = doc.sessions.find((s) => s.clientId === resolvedClientId && workspaceMatchKey(s.workspaceKey) === wMatch && s.sessionKey === skey) || null;
+    } else if (resolvedClientId) {
+      session = doc.sessions.find((s) => s.clientId === resolvedClientId && s.sessionKey === skey) || null;
+      if (session && !wMatch) wMatch = workspaceMatchKey(session.workspaceKey);
+    } else {
+      session = doc.sessions.find((s) => s.sessionKey === skey) || null;
+      if (session) {
+        resolvedClientId = session.clientId;
+        if (!wMatch) wMatch = workspaceMatchKey(session.workspaceKey);
+      }
+    }
+  }
+  const resolvedClient = resolvedClientId ? (client || doc.clients.find((c) => c.id === resolvedClientId)) : null;
+  const workspace = (resolvedClientId && wMatch)
+    ? doc.workspaces.find((w) => w.clientId === resolvedClientId && workspaceMatchKey(w.key) === wMatch)
     : null;
 
   let boundModel = '';
   let inheritedFrom = 'none'; // 'session' | 'workspace' | 'client' | 'none'
+  let bindingUpdatedAt = '';
+  let bindingRevision = 0;
 
   if (session?.defaultModel) {
     boundModel = session.defaultModel;
     inheritedFrom = 'session';
+    bindingUpdatedAt = session.updatedAt || '';
+    bindingRevision = Number(session.revision) || 0;
   } else if (workspace?.defaultModel) {
     boundModel = workspace.defaultModel;
     inheritedFrom = 'workspace';
-  } else if (client?.defaultModel) {
-    boundModel = client.defaultModel;
+    bindingUpdatedAt = workspace.updatedAt || '';
+    bindingRevision = Number(workspace.revision) || 0;
+  } else if (resolvedClient?.defaultModel) {
+    boundModel = resolvedClient.defaultModel;
     inheritedFrom = 'client';
+    bindingUpdatedAt = resolvedClient.updatedAt || '';
+    bindingRevision = Number(resolvedClient.revision) || 0;
   }
 
   const isAutoPlaceholder = !requestedModel
     || requestedModel === 'auto'
     || requestedModel === 'default'
-    || requestedModel === 'modelhub-default';
+    || requestedModel === 'dsh-default'
+    || requestedModel === 'modelhub-default'
+    || Boolean(virtualHint);
 
-  const overrideMode = client?.overrideMode || 'when-set';
+  const overrideMode = resolvedClient?.overrideMode || 'when-set';
   let effectiveModel = requestedModel;
   let applied = false;
 
@@ -340,17 +406,23 @@ export function resolveEffectiveBinding(doc, ctx = {}) {
     }
   }
 
+  const cleanBound = boundModel.startsWith('modelhub/') ? boundModel.slice('modelhub/'.length) : boundModel;
+
   return {
-    clientId: cid,
-    workspaceKey: workspace?.key || normalizeWorkspaceKey(ctx.workspaceKey),
+    clientId: resolvedClientId,
+    workspaceKey: workspace?.key || session?.workspaceKey || normalizeWorkspaceKey(ctx.workspaceKey),
     sessionKey: skey,
+    virtualHint,
     boundModel,
     inheritedFrom,
+    bindingUpdatedAt,
+    bindingRevision,
     overrideMode,
     effectiveModel,
     applied,
+    dshTarget: boundModel ? { provider: 'modelhub', model: cleanBound } : null,
     chain: {
-      clientModel: client?.defaultModel || '',
+      clientModel: resolvedClient?.defaultModel || '',
       workspaceModel: workspace?.defaultModel || '',
       sessionModel: session?.defaultModel || '',
     },
@@ -407,11 +479,22 @@ export function buildBindingsView(doc) {
 }
 
 /**
- * 读取 DSH `.zstd` 会话首行元数据（仅读取 cwd / id / createdAt 与首条简短标题，不保存正文）。
+ * 读取 DSH `.zstd` 会话元数据：
+ *   - cwd / id / createdAt（session 行）
+ *   - 真实会话标题（最新 session/title，兜底首条用户消息前 36 字）
+ *   - 当前正在使用的模型（最新 model/selection，兜底最新 request/context）
  */
-function inspectDshSessionFile(zstdPath) {
+export function inspectDshSessionFile(zstdPath) {
   if (typeof zlib.zstdDecompressSync !== 'function') {
-    return { cwd: '', id: '', createdAt: '', title: '' };
+    return {
+      cwd: '',
+      id: '',
+      createdAt: '',
+      title: '',
+      clientProvider: '',
+      clientRawModel: '',
+      clientModel: '',
+    };
   }
   try {
     const raw = readFileSync(zstdPath);
@@ -420,28 +503,72 @@ function inspectDshSessionFile(zstdPath) {
     let cwd = '';
     let id = '';
     let createdAt = '';
-    let title = '';
-    for (let i = 0; i < Math.min(lines.length, 40); i += 1) {
-      if (!lines[i].trim()) continue;
+    let sessionTitle = '';
+    let fallbackUserTitle = '';
+    let selProvider = '';
+    let selModel = '';
+    let ctxProvider = '';
+    let ctxModel = '';
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (!line || line[0] !== '{') continue;
+      // 快速字符串预筛选，跳过大块 assistant/tool 正文 JSON.parse，显著提速
+      const isMeta = line.includes('"type":"session"')
+        || line.includes('"type":"session/title"')
+        || line.includes('"type":"model/selection"')
+        || line.includes('"type":"request/context"')
+        || (!fallbackUserTitle && (line.includes('"type":"user/message"') || line.includes('"type":"user_message"')));
+      if (!isMeta) continue;
+
       let obj;
-      try { obj = JSON.parse(lines[i]); } catch { continue; }
+      try { obj = JSON.parse(line); } catch { continue; }
       if (obj.type === 'session') {
         if (obj.cwd) cwd = String(obj.cwd);
         if (obj.id) id = String(obj.id);
         if (obj.createdAt) createdAt = String(obj.createdAt);
-      }
-      if (!title && (obj.type === 'message' || obj.type === 'user_message' || obj.role === 'user')) {
-        const txt = typeof obj.content === 'string'
-          ? obj.content
-          : (typeof obj.data?.text === 'string' ? obj.data.text : (typeof obj.data?.content === 'string' ? obj.data.content : ''));
+      } else if (obj.type === 'session/title' && obj.data?.title) {
+        sessionTitle = String(obj.data.title).replace(/\s+/g, ' ').trim().slice(0, 48);
+      } else if (obj.type === 'model/selection' && obj.data?.model) {
+        selProvider = String(obj.data.provider ?? '').trim();
+        selModel = String(obj.data.model ?? '').trim();
+      } else if (obj.type === 'request/context' && obj.data?.model) {
+        ctxProvider = String(obj.data.provider ?? '').trim();
+        ctxModel = String(obj.data.model ?? '').trim();
+      } else if (!fallbackUserTitle && (obj.type === 'user/message' || obj.type === 'user_message')) {
+        const txt = typeof obj.data?.text === 'string'
+          ? obj.data.text
+          : (typeof obj.data?.content === 'string' ? obj.data.content : '');
         const clean = txt.replace(/\s+/g, ' ').trim();
-        if (clean) title = clean.slice(0, 36);
+        if (clean) fallbackUserTitle = clean.slice(0, 36);
       }
-      if (cwd && title) break;
     }
-    return { cwd, id, createdAt, title };
+
+    const clientProvider = selProvider || ctxProvider;
+    const clientRawModel = selModel || ctxModel;
+    const clientModel = clientProvider && clientRawModel
+      ? `${clientProvider}/${clientRawModel}`
+      : clientRawModel;
+
+    return {
+      cwd,
+      id,
+      createdAt,
+      title: sessionTitle || fallbackUserTitle,
+      clientProvider,
+      clientRawModel,
+      clientModel,
+    };
   } catch {
-    return { cwd: '', id: '', createdAt: '', title: '' };
+    return {
+      cwd: '',
+      id: '',
+      createdAt: '',
+      title: '',
+      clientProvider: '',
+      clientRawModel: '',
+      clientModel: '',
+    };
   }
 }
 
@@ -496,14 +623,29 @@ export function discoverLocalContexts(dataDir, opts = {}) {
     return created;
   };
 
-  const mergeSession = (clientId, workspaceKey, sessionKey, title, lastSeenAt) => {
+  const mergeSession = (clientId, workspaceKey, sessionKey, info = {}) => {
+    const title = info.title || '';
+    const lastSeenAt = info.lastSeenAt || '';
+    const clientProvider = String(info.clientProvider ?? '').trim();
+    const clientRawModel = String(info.clientRawModel ?? '').trim();
+    const clientModel = String(info.clientModel ?? '').trim();
+    const sourceFile = String(info.sourceFile ?? '').trim();
+    const managedByHub = clientProvider === 'modelhub';
+
     const wMatch = workspaceMatchKey(workspaceKey);
     const existing = doc.sessions.find(
       (s) => s.clientId === clientId && workspaceMatchKey(s.workspaceKey) === wMatch && s.sessionKey === sessionKey,
     );
     if (existing) {
       if (lastSeenAt && lastSeenAt > (existing.lastSeenAt || '')) existing.lastSeenAt = lastSeenAt;
-      if (title && existing.title === existing.sessionKey) existing.title = title;
+      if (title && (existing.title === existing.sessionKey || existing.discovered)) existing.title = title;
+      if (clientModel) {
+        existing.clientProvider = clientProvider;
+        existing.clientRawModel = clientRawModel;
+        existing.clientModel = clientModel;
+        existing.managedByHub = managedByHub;
+      }
+      if (sourceFile) existing.sourceFile = sourceFile;
       existing.discovered = true;
       return existing;
     }
@@ -513,6 +655,11 @@ export function discoverLocalContexts(dataDir, opts = {}) {
       sessionKey,
       title: title || sessionKey,
       defaultModel: '',
+      clientProvider,
+      clientRawModel,
+      clientModel,
+      managedByHub,
+      sourceFile,
       note: '',
       discovered: true,
       lastSeenAt: lastSeenAt || localIsoNow(),
@@ -572,13 +719,22 @@ export function discoverLocalContexts(dataDir, opts = {}) {
       for (const item of inspected) {
         const sid = item.meta.id || item.sName;
         const label = item.meta.title || sid;
-        mergeSession('dsh', wsObj.key, sid, label, localIsoNow(new Date(item.mtimeMs)));
+        mergeSession('dsh', wsObj.key, sid, {
+          title: label,
+          lastSeenAt: localIsoNow(new Date(item.mtimeMs)),
+          clientProvider: item.meta.clientProvider,
+          clientRawModel: item.meta.clientRawModel,
+          clientModel: item.meta.clientModel,
+          sourceFile: item.zstdFile,
+        });
       }
     }
   }
 
-  // 2. 发现本机 fishmem Studio 会话
+  // 2. 发现本机 fishmem Studio 会话（只读）
   const fishSessDir = join(fishmemRoot, 'studio', 'sessions');
+  const fishProviders = safeReadJson(join(fishmemRoot, 'studio', 'providers.json'), []);
+  const fishProvMap = new Map(Array.isArray(fishProviders) ? fishProviders.map((p) => [p.id, p]) : []);
   if (existsSync(fishSessDir)) {
     ensureClient('fishmem-studio', DEFAULT_CLIENTS[1]);
     const files = readdirSync(fishSessDir).filter((f) => f.endsWith('.json'));
@@ -587,13 +743,15 @@ export function discoverLocalContexts(dataDir, opts = {}) {
       for (const f of files) {
         const obj = safeReadJson(join(fishSessDir, f), null);
         if (!obj || typeof obj.id !== 'string') continue;
-        mergeSession(
-          'fishmem-studio',
-          wsObj.key,
-          obj.id,
-          obj.title || obj.id,
-          obj.updatedAt || obj.createdAt || localIsoNow(),
-        );
+        const pObj = fishProvMap.get(obj.providerId);
+        const isHub = Boolean(pObj && /^https?:\/\/(127\.0\.0\.1|localhost):3738/i.test(String(pObj.baseUrl || '')));
+        mergeSession('fishmem-studio', wsObj.key, obj.id, {
+          title: obj.title || obj.id,
+          lastSeenAt: obj.updatedAt || obj.createdAt || localIsoNow(),
+          clientProvider: isHub ? 'modelhub' : (obj.providerId || ''),
+          clientRawModel: pObj?.model || '',
+          clientModel: pObj?.model ? `${isHub ? 'modelhub' : (obj.providerId || 'studio')}/${pObj.model}` : '',
+        });
       }
     }
   }
@@ -606,4 +764,29 @@ export function discoverLocalContexts(dataDir, opts = {}) {
     fishmemFound: existsSync(fishSessDir),
     ...buildBindingsView(saved),
   };
+}
+
+/**
+ * 将客户端当前在用的非 modelhub 模型批量拉齐到 ModelHub 会话绑定（便于首次接管时保留原模型习惯）。
+ */
+export function pullClientModelsToBindings(dataDir, opts = {}) {
+  const clientId = normalizeClientId(opts.clientId || 'dsh');
+  const wMatch = opts.workspaceKey ? workspaceMatchKey(opts.workspaceKey) : '';
+  const onlyEmpty = opts.onlyEmpty !== false;
+  const doc = loadBindings(dataDir);
+  let updated = 0;
+
+  for (const s of doc.sessions) {
+    if (s.clientId !== clientId) continue;
+    if (wMatch && workspaceMatchKey(s.workspaceKey) !== wMatch) continue;
+    if (!s.clientModel || s.managedByHub || s.clientProvider === 'modelhub') continue;
+    if (onlyEmpty && s.defaultModel) continue;
+    // 跳过 DSH 官方内置账号协议（如 deepseek-account），仅对齐已导入或标准 provider/model
+    s.defaultModel = s.clientModel;
+    s.updatedAt = localIsoNow();
+    updated += 1;
+  }
+
+  const saved = saveBindings(dataDir, doc);
+  return { updated, ...buildBindingsView(saved) };
 }

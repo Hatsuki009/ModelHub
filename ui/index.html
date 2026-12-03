@@ -103,9 +103,14 @@
             <label class="check-inline">
               <input type="checkbox" id="bind-include-temp" /> 包含 Temp 目录
             </label>
-            <button class="btn btn-primary" id="bind-discover-btn" type="button">🔄 扫描本机 DSH / fishmem 会话</button>
+            <button class="btn btn-secondary" id="bind-pull-dsh-btn" type="button" title="把 DSH 会话当前在用的模型只读拉入 ModelHub 绑定表">⬇️ 拉齐 DSH 当前模型</button>
+            <button class="btn btn-secondary" id="bind-discover-btn" type="button">🔄 刷新本机状态</button>
+            <button class="btn btn-primary" id="dsh-register-btn" type="button" title="把 ModelHub 的统一网关模型清单同步到 DSH 的 cordis.patch.yml（写前自动备份，绝不触碰任何会话文件）">🔌 同步模型清单到 DSH</button>
           </div>
         </div>
+
+        <div id="dsh-sync-bar" class="card dsh-sync-bar hidden"></div>
+        <div id="qq-bridge-bar" class="card dsh-sync-bar hidden"></div>
 
         <div class="cascade-grid">
           <!-- 第 1 栏：客户端 -->

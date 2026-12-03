@@ -21,7 +21,9 @@
 4. **客户端 → 工作区 → 会话 三级默认模型管理**
    - 继承优先级：**会话单独指定 ＞ 工作区默认 ＞ 客户端默认 ＞ 沿用请求原模型**。
    - 会话默认按所属工作区运行，改动工作区默认模型后自动批量跟随；单个会话也可随时覆盖或一键恢复默认。
-   - 支持一键只读发现本机 DSH（`~/.dsh/sessions`）与 fishmem Studio 会话（Node `>= 22.15` 原生 zstd 还原真实工作区路径），同时支持网关请求头实时路由与 `GET /api/bindings/resolve` 查询。
+   - 支持一键**只读**发现本机 DSH（`~/.dsh/sessions`）与 fishmem Studio 会话（Node `>= 22.15` 原生 zstd 还原真实工作区路径、标题与当前使用模型，**绝不改动任何 DSH 会话原文件**）。
+   - 支持一键将 ModelHub 全部逻辑别名与已启用供应商模型同步注册到 DSH 的 `modelhub` 统一网关提供商（写前自动备份 `cordis.patch.yml`），实现所有请求一致经由 ModelHub 转发与记账。
+   - 支持 `GET /api/bindings/resolve?client=&workspace=&session=&register=1` 返回毫秒级修订号 `bindingRevision`，供外部桥接/Agent（如 `qq-bridge`）在发消息前通过官方接口毫秒级热同步模型，并内置可选的 `qq-bridge` 模型线路一键托管/还原与活跃会话对照面板。
 5. **实测用量、耗时与来源账本**
    - 按月追加落盘 `data/ledger-YYYY-MM.jsonl`，仅记录元数据（时间、来源、模型、实际路由、首字延迟 TTFT、总耗时、实测/估算 Token、主备切换状态），**默认不保存对话正文**。
    - 支持 `X-ModelHub-Source` 请求头与 API Key 前缀（如 `mh-cursor`、`mh-dsh`、`mh-fishmem-studio`）自动区分多端来源。
@@ -99,6 +101,8 @@ ModelHub/
 │   ├── probe.mjs             # 供应商测速连通与上游模型拉取
 │   ├── ledger.mjs            # 按月 JSONL 账本与多维统计聚合
 │   ├── dsh-importer.mjs      # 本机 DSH 只读扫描与一键导入
+│   ├── dsh-sync.mjs          # DSH modelhub 统一网关供应商注册与同步
+│   ├── qq-bridge-sync.mjs    # QQ-Bridge 模型线路托管、一键还原与活跃会话观测
 │   ├── bindings.mjs          # 客户端 → 工作区 → 会话三级模型策略与本地会话发现
 │   └── defaults.mjs          # 默认网关配置、供应商骨架与逻辑别名模板
 ├── ui/                       # 零构建原生 HTML / CSS / ESM 管理台

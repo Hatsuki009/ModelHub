@@ -33,11 +33,22 @@ import {
   deleteWorkspace,
   discoverLocalContexts,
   loadBindings,
+  pullClientModelsToBindings,
   resolveEffectiveBinding,
   upsertClient,
   upsertSession,
   upsertWorkspace,
 } from './bindings.mjs';
+import {
+  applyDshSessionsSync,
+  getDshSyncStatus,
+  registerModelHubInDsh,
+} from './dsh-sync.mjs';
+import {
+  getQqBridgeStatus,
+  restoreQqBridge,
+  takeoverQqBridge,
+} from './qq-bridge-sync.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..');
@@ -298,11 +309,25 @@ export function createModelHubServer(opts = {}) {
       }
 
       if (pathname === '/api/bindings/resolve' && method === 'GET') {
-        const doc = loadBindings(dataDir);
+        const clientId = urlObj.searchParams.get('client') || '';
+        const workspaceKey = urlObj.searchParams.get('workspace') || '';
+        const sessionKey = urlObj.searchParams.get('session') || '';
+        const shouldRegister = urlObj.searchParams.get('register') === '1';
+        let doc = loadBindings(dataDir);
+        // 若外部客户端（如 qq-bridge）刚新开了会话，且尚未登记在 bindings 中，轻量登记以便立即可见（不覆盖已有绑定）
+        if (shouldRegister && clientId && workspaceKey && sessionKey) {
+          const exists = doc.sessions.some((s) => s.clientId === clientId && s.sessionKey === sessionKey);
+          if (!exists) {
+            try {
+              upsertSession(dataDir, { clientId, workspaceKey, sessionKey });
+              doc = loadBindings(dataDir);
+            } catch { /* ignore */ }
+          }
+        }
         const resolved = resolveEffectiveBinding(doc, {
-          clientId: urlObj.searchParams.get('client') || '',
-          workspaceKey: urlObj.searchParams.get('workspace') || '',
-          sessionKey: urlObj.searchParams.get('session') || '',
+          clientId,
+          workspaceKey,
+          sessionKey,
           requestedModel: urlObj.searchParams.get('model') || '',
         });
         return sendJson(res, 200, { ok: true, ...resolved }, corsHeaders);
@@ -367,6 +392,87 @@ export function createModelHubServer(opts = {}) {
           ok: true,
           bindings: buildBindingsView(loadBindings(dataDir)),
         }, corsHeaders);
+      }
+
+      // --- DSH 路线 B 同步接口（只读状态 / 一键注册 modelhub 供应商 / 拉齐模型 / 托管会话） ---
+      if (pathname === '/api/dsh/sync/status' && method === 'GET') {
+        const status = getDshSyncStatus({ dshDir: urlObj.searchParams.get('dshDir') || undefined });
+        return sendJson(res, 200, { ok: true, ...status }, corsHeaders);
+      }
+
+      if (pathname === '/api/dsh/sync/register-provider' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const addr = server.address();
+        const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+        const result = registerModelHubInDsh({
+          dshDir: body?.dshDir || undefined,
+          dataDir,
+          profiles: Array.isArray(body?.profiles) ? body.profiles : [],
+          gatewayUrl: body?.gatewayUrl || `http://${host}:${actualPort}/v1`,
+          tokenValue: body?.tokenValue || 'mh-dsh',
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          ...result,
+          status: getDshSyncStatus({ dshDir: body?.dshDir || undefined }),
+        }, corsHeaders);
+      }
+
+      if (pathname === '/api/dsh/sync/pull-models' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = pullClientModelsToBindings(dataDir, {
+          clientId: body?.clientId || 'dsh',
+          workspaceKey: body?.workspaceKey || '',
+          onlyEmpty: body?.onlyEmpty !== false,
+        });
+        return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
+      }
+
+      if (pathname === '/api/dsh/sync/apply-sessions' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = applyDshSessionsSync({
+          dataDir,
+          dshDir: body?.dshDir || undefined,
+          workspaceKey: body?.workspaceKey || '',
+          sessionKeys: Array.isArray(body?.sessionKeys) ? body.sessionKeys : [],
+          mode: body?.mode || 'hub',
+          onlyFollowingWorkspace: Boolean(body?.onlyFollowingWorkspace),
+        });
+        return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
+      }
+
+      // --- QQ-Bridge 模型线路托管与一键还原 ---
+      if (pathname === '/api/qq-bridge/status' && method === 'GET') {
+        const status = getQqBridgeStatus({
+          qqBridgeDir: urlObj.searchParams.get('qqBridgeDir') || undefined,
+          dshDir: urlObj.searchParams.get('dshDir') || undefined,
+          dataDir,
+        });
+        return sendJson(res, 200, { ok: true, ...status }, corsHeaders);
+      }
+
+      if (pathname === '/api/qq-bridge/takeover' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const addr = server.address();
+        const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+        const result = takeoverQqBridge({
+          qqBridgeDir: body?.qqBridgeDir || undefined,
+          dataDir,
+          dshDir: body?.dshDir || undefined,
+          aliasId: body?.aliasId || 'qq-chat',
+          gatewayUrl: body?.gatewayUrl || `http://${host}:${actualPort}/v1`,
+          syncDshProvider: body?.syncDshProvider !== false,
+        });
+        return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
+      }
+
+      if (pathname === '/api/qq-bridge/restore' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = restoreQqBridge({
+          qqBridgeDir: body?.qqBridgeDir || undefined,
+          dataDir,
+        });
+        return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
       }
 
       // --- 供应商管理 ---
