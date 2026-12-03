@@ -153,6 +153,10 @@ npm test
 - 网关默认强制校验回环监听地址（`127.0.0.1` / `localhost` / `::1`），防止意外暴露至局域网或公网。
 - 管理端所有接口永不明文回显已保存的 API Key。
 
+## 更新日志
+
+详见 [CHANGELOG.md](./CHANGELOG.md)。
+
 ## License
 
 [MIT](./LICENSE)
