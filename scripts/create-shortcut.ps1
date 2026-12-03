@@ -14,7 +14,8 @@ $Shortcut = $WshShell.CreateShortcut($LinkPath)
 $Shortcut.TargetPath = "powershell.exe"
 $Shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$LaunchScript`""
 $Shortcut.WorkingDirectory = $RepoRoot
-$Shortcut.Description = "启动并打开 ModelHub 本地模型 API 管理器 (http://127.0.0.1:3738)"
+$Shortcut.Description = "启动并打开 ModelHub 本地模型 API 管理器（无黑框后台常驻，http://127.0.0.1:3738）"
+$Shortcut.WindowStyle = 7
 $Shortcut.IconLocation = "$env:SystemRoot\System32\shell32.dll,13"
 $Shortcut.Save()
 

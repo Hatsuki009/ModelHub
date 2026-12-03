@@ -40,17 +40,23 @@ if (-not $nodeCmd) {
 }
 
 # 彻底静默无窗口后台拉起服务（不占任务栏窗口，关掉浏览器网页也绝不断开网关）
-$ensureScript = Join-Path $PSScriptRoot "ensure-modelhub.mjs"
 $env:MODELHUB_HOST = $BindHost
 $env:MODELHUB_PORT = "$Port"
-Start-Process -FilePath $nodeCmd `
-  -ArgumentList @($ensureScript, "--quiet") `
-  -WorkingDirectory $RepoRoot `
-  -WindowStyle Hidden `
-  -Wait
+$env:MODELHUB_NODE_PATH = $nodeCmd
+$silentVbs = Join-Path $PSScriptRoot "launch-modelhub-silent.vbs"
 
-# 最多再确认等待 4 秒直到端口就绪
-for ($i = 0; $i -lt 16; $i++) {
+if (Test-Path $silentVbs) {
+  Start-Process -FilePath "wscript.exe" -ArgumentList @("//nologo", $silentVbs) -WorkingDirectory $RepoRoot
+} else {
+  $ensureScript = Join-Path $PSScriptRoot "ensure-modelhub.mjs"
+  Start-Process -FilePath $nodeCmd `
+    -ArgumentList @($ensureScript, "--quiet") `
+    -WorkingDirectory $RepoRoot `
+    -WindowStyle Hidden
+}
+
+# 最多再确认等待 6 秒直到端口就绪
+for ($i = 0; $i -lt 24; $i++) {
   if (Test-ModelHubReady) { break }
   Start-Sleep -Milliseconds 250
 }
