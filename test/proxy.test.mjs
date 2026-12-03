@@ -267,3 +267,92 @@ test('端到端网关测试：非流式 / SSE流式 / 主备切换 / 密钥脱�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('安全退出与在途请求检测：有活跃模型请求时返回 409 拒绝打断，完成后允许安全退出', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'modelhub-inflight-'));
+  let releaseUpstream;
+  const upstreamGate = new Promise((r) => { releaseUpstream = r; });
+
+  const slowUpstream = await startMockUpstream(async (_req, res, body) => {
+    await upstreamGate;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'chatcmpl-slow',
+      object: 'chat.completion',
+      model: body.model,
+      choices: [{ index: 0, message: { role: 'assistant', content: 'done' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+    }));
+  });
+
+  const hub = createModelHubServer({ host: '127.0.0.1', port: 0, dataDir: dir });
+  const info = await hub.start();
+
+  try {
+    saveProviders(dir, [
+      { id: 'slow-p', name: '慢上游', baseUrl: slowUpstream.url, apiKey: 'k', enabled: true, models: ['slow-m'] },
+    ]);
+
+    // 发起一个正在进行的请求（携带程序/工作区/会话上下文，不 await 结束）
+    const pendingReq = fetch(`${info.gatewayUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer mh-dsh',
+        'x-modelhub-workspace': 'C:\\Demo\\Workspace',
+        'x-modelhub-session': 'session-demo-busy',
+      },
+      body: JSON.stringify({ model: 'slow-m', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+
+    // 等待服务端登记到 inFlight
+    for (let i = 0; i < 20; i += 1) {
+      const h = await (await fetch(`${info.url}/api/health`)).json();
+      if (h.inFlightCount === 1) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const busyHealth = await (await fetch(`${info.url}/api/health`)).json();
+    assert.equal(busyHealth.inFlightCount, 1);
+    assert.equal(busyHealth.inFlight[0].source, 'dsh');
+    assert.equal(busyHealth.inFlight[0].workspace, 'C:\\Demo\\Workspace');
+    assert.equal(busyHealth.inFlight[0].session, 'session-demo-busy');
+    assert.equal(busyHealth.inFlight[0].model, 'slow-m');
+
+    // 繁忙时调用 shutdown(check) 或 restart 必须返回 409 拒绝打断
+    const sdBusy = await fetch(`${info.url}/api/admin/shutdown`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'check' }),
+    });
+    assert.equal(sdBusy.status, 409);
+
+    const rsBusy = await fetch(`${info.url}/api/admin/restart`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(rsBusy.status, 409);
+
+    // 放行在途请求，确认完成后 inFlightCount 归零
+    releaseUpstream();
+    const completed = await pendingReq;
+    assert.equal(completed.status, 200);
+
+    const idleHealth = await (await fetch(`${info.url}/api/health`)).json();
+    assert.equal(idleHealth.inFlightCount, 0);
+
+    // 空闲后允许安全退出（200）
+    const sdIdle = await fetch(`${info.url}/api/admin/shutdown`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'check' }),
+    });
+    assert.equal(sdIdle.status, 200);
+  } finally {
+    releaseUpstream();
+    await hub.stop({ waitTimeoutMs: 1000 });
+    await slowUpstream.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -39,6 +39,7 @@
           <strong id="stat-today-tok">-</strong>
         </div>
         <button class="btn btn-secondary" id="global-refresh-btn" type="button">↻ 刷新</button>
+        <button class="btn btn-danger-outline" id="safe-power-btn" type="button" title="检测无进行中的模型请求后再安全重启或退出">⏻ 重启 / 退出</button>
       </div>
     </header>
 
@@ -564,6 +565,30 @@
           <button class="btn btn-secondary" id="ob-skip-btn" type="button">跳过，稍后再配</button>
           <div class="spacer"></div>
           <button class="btn btn-primary" id="ob-apply-btn" type="button">✨ 应用所选并开始使用</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 弹窗：安全重启 / 退出前在途检测 ==================== -->
+  <div class="modal-backdrop hidden" id="power-modal">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <h3>🛡️ 安全退出 / 重启检测</h3>
+          <div class="muted small">退出或重启前自动检测是否仍有 DSH / Cursor / 脚本正在使用网关模型，避免打断运行中的任务。</div>
+        </div>
+        <button class="icon-btn" id="power-close-btn" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="power-check-box" class="probe-result">正在检测网关当前活跃请求...</div>
+        <div id="power-inflight-list" class="tokens-list"></div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" id="power-recheck-btn" type="button">🔍 重新检测</button>
+          <div class="spacer"></div>
+          <button class="btn btn-secondary" id="power-cancel-btn" type="button">取消</button>
+          <button class="btn btn-primary" id="power-restart-btn" type="button" disabled>🔄 确认安全重启</button>
+          <button class="btn btn-danger-outline" id="power-shutdown-btn" type="button" disabled>⏻ 确认安全退出</button>
         </div>
       </div>
     </div>

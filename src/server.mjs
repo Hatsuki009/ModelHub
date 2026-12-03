@@ -1,6 +1,7 @@
 // modelhub/src/server.mjs —— 多端兼容本地模型 API 网关 + 管理台服务端
 
 import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
@@ -157,6 +158,61 @@ export function createModelHubServer(opts = {}) {
   loadBindings(dataDir);
 
   const startedAt = Date.now();
+  const inFlight = new Map(); // id -> { endpoint, source, model, stream, startedAt }
+  let inFlightSeq = 0;
+  let draining = false;
+  let drainWaiters = [];
+
+  function notifyIfDrained() {
+    if (inFlight.size === 0 && drainWaiters.length) {
+      const list = drainWaiters;
+      drainWaiters = [];
+      for (const fn of list) fn();
+    }
+  }
+
+  function snapshotInFlight() {
+    const now = Date.now();
+    return [...inFlight.entries()].map(([id, info]) => ({
+      id,
+      endpoint: info.endpoint,
+      source: info.source,
+      workspace: info.workspace || '',
+      session: info.session || '',
+      sessionTitle: info.sessionTitle || '',
+      model: info.model,
+      stream: info.stream,
+      elapsedMs: now - info.startedAt,
+    }));
+  }
+
+  function lookupSessionTitle(clientId, sessionKey) {
+    if (!sessionKey) return '';
+    try {
+      const doc = loadBindings(dataDir);
+      const hit = doc.sessions.find((s) => (!clientId || s.clientId === clientId) && s.sessionKey === sessionKey)
+        || doc.sessions.find((s) => s.sessionKey === sessionKey);
+      return hit?.title || '';
+    } catch {
+      return '';
+    }
+  }
+
+  function waitUntilIdle(timeoutMs = 120000) {
+    if (inFlight.size === 0) return Promise.resolve(true);
+    return new Promise((resolveWait) => {
+      const done = () => {
+        clearTimeout(timer);
+        resolveWait(inFlight.size === 0);
+      };
+      const timer = setTimeout(() => {
+        drainWaiters = drainWaiters.filter((f) => f !== done);
+        resolveWait(inFlight.size === 0);
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+      drainWaiters.push(done);
+    });
+  }
 
   const server = createServer(async (req, res) => {
     const settings = loadSettings(dataDir);
@@ -196,6 +252,9 @@ export function createModelHubServer(opts = {}) {
       }
 
       if (pathname === '/v1/chat/completions' && method === 'POST') {
+        if (draining) {
+          return sendJson(res, 503, { error: { message: 'ModelHub 正在准备优雅退出，暂不接受新模型请求，请稍后重试', type: 'server_draining' } }, corsHeaders);
+        }
         const auth = checkLocalAuth(req, settings);
         if (!auth.ok) {
           return sendJson(res, 401, { error: { message: auth.error, type: 'authentication_error' } }, corsHeaders);
@@ -204,21 +263,40 @@ export function createModelHubServer(opts = {}) {
         const providers = loadProviders(dataDir);
         const aliases = loadAliases(dataDir);
         const requestContext = detectRequestContext(req, settings, auth.matchedLabel);
-        return await handleChatCompletions({
-          req,
-          res,
-          body,
-          dataDir,
-          providers,
-          aliases,
-          settings,
+        const trackId = ++inFlightSeq;
+        inFlight.set(trackId, {
+          endpoint: '/v1/chat/completions',
           source: requestContext.clientId,
-          requestContext,
-          corsHeaders,
+          workspace: requestContext.workspaceKey || '',
+          session: requestContext.sessionKey || '',
+          sessionTitle: lookupSessionTitle(requestContext.clientId, requestContext.sessionKey),
+          model: String(body?.model ?? ''),
+          stream: Boolean(body?.stream),
+          startedAt: Date.now(),
         });
+        try {
+          return await handleChatCompletions({
+            req,
+            res,
+            body,
+            dataDir,
+            providers,
+            aliases,
+            settings,
+            source: requestContext.clientId,
+            requestContext,
+            corsHeaders,
+          });
+        } finally {
+          inFlight.delete(trackId);
+          notifyIfDrained();
+        }
       }
 
       if (pathname === '/v1/embeddings' && method === 'POST') {
+        if (draining) {
+          return sendJson(res, 503, { error: { message: 'ModelHub 正在准备优雅退出，暂不接受新模型请求，请稍后重试', type: 'server_draining' } }, corsHeaders);
+        }
         const auth = checkLocalAuth(req, settings);
         if (!auth.ok) {
           return sendJson(res, 401, { error: { message: auth.error, type: 'authentication_error' } }, corsHeaders);
@@ -227,23 +305,40 @@ export function createModelHubServer(opts = {}) {
         const providers = loadProviders(dataDir);
         const aliases = loadAliases(dataDir);
         const requestContext = detectRequestContext(req, settings, auth.matchedLabel);
-        return await handleEmbeddings({
-          req,
-          res,
-          body,
-          dataDir,
-          providers,
-          aliases,
-          settings,
+        const trackId = ++inFlightSeq;
+        inFlight.set(trackId, {
+          endpoint: '/v1/embeddings',
           source: requestContext.clientId,
-          corsHeaders,
+          workspace: requestContext.workspaceKey || '',
+          session: requestContext.sessionKey || '',
+          sessionTitle: lookupSessionTitle(requestContext.clientId, requestContext.sessionKey),
+          model: String(body?.model ?? ''),
+          stream: false,
+          startedAt: Date.now(),
         });
+        try {
+          return await handleEmbeddings({
+            req,
+            res,
+            body,
+            dataDir,
+            providers,
+            aliases,
+            settings,
+            source: requestContext.clientId,
+            corsHeaders,
+          });
+        } finally {
+          inFlight.delete(trackId);
+          notifyIfDrained();
+        }
       }
 
       // ================== 本地管理 API (/api/*) ==================
       if (pathname === '/api/health' && method === 'GET') {
         const addr = server.address();
         const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+        const activeList = snapshotInFlight();
         return sendJson(res, 200, {
           ok: true,
           service: 'modelhub',
@@ -253,7 +348,92 @@ export function createModelHubServer(opts = {}) {
           gatewayUrl: `http://${host}:${actualPort}/v1`,
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
           dataDir,
+          inFlightCount: activeList.length,
+          inFlight: activeList,
+          draining,
         }, corsHeaders);
+      }
+
+      // 安全退出接口：默认检查是否有在途模型请求，繁忙时返回 409 绝不打断正在运行的任务
+      if (pathname === '/api/admin/shutdown' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const mode = String(body?.mode || 'check'); // 'check' | 'drain' | 'force'
+        const activeList = snapshotInFlight();
+        if (activeList.length > 0 && mode === 'check') {
+          return sendJson(res, 409, {
+            ok: false,
+            busy: true,
+            inFlightCount: activeList.length,
+            inFlight: activeList,
+            error: `当前仍有 ${activeList.length} 个进行中的模型请求，拒绝打断退出`,
+          }, corsHeaders);
+        }
+        draining = true;
+        sendJson(res, 200, {
+          ok: true,
+          mode,
+          draining: true,
+          inFlightCount: activeList.length,
+          message: activeList.length > 0
+            ? `已进入排空状态，将在 ${activeList.length} 个进行中的请求完成后自动退出`
+            : '当前无在途请求，正在优雅退出',
+        }, corsHeaders);
+        setImmediate(async () => {
+          if (mode === 'drain' && inFlight.size > 0) {
+            await waitUntilIdle(Number(body?.timeoutMs) || 120000);
+          }
+          server.close(() => {
+            if (typeof opts.onShutdown === 'function') opts.onShutdown();
+          });
+        });
+        return;
+      }
+
+      // 安全重启接口：同样严格要求 inFlightCount === 0（繁忙返回 409），空闲后拉起独立子进程接管再优雅退出
+      if (pathname === '/api/admin/restart' && method === 'POST') {
+        const activeList = snapshotInFlight();
+        if (activeList.length > 0) {
+          return sendJson(res, 409, {
+            ok: false,
+            busy: true,
+            inFlightCount: activeList.length,
+            inFlight: activeList,
+            error: `当前仍有 ${activeList.length} 个进行中的模型请求，拒绝打断重启`,
+          }, corsHeaders);
+        }
+        const addr = server.address();
+        const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+        draining = true;
+        sendJson(res, 200, {
+          ok: true,
+          restarting: true,
+          message: '检测通过，正在安全重启 ModelHub 服务...',
+        }, corsHeaders);
+
+        setImmediate(() => {
+          server.close(() => {
+            try {
+              const ensureScript = resolve(REPO_ROOT, 'scripts', 'ensure-modelhub.mjs');
+              const child = spawn(process.execPath, [ensureScript, '--quiet'], {
+                cwd: REPO_ROOT,
+                detached: true,
+                windowsHide: true,
+                stdio: 'ignore',
+                env: {
+                  ...process.env,
+                  MODELHUB_HOST: host,
+                  MODELHUB_PORT: String(actualPort),
+                  MODELHUB_DATA_DIR: dataDir,
+                },
+              });
+              child.unref();
+            } catch {
+              // ignore
+            }
+            if (typeof opts.onShutdown === 'function') opts.onShutdown();
+          });
+        });
+        return;
       }
 
       if (pathname === '/api/catalog' && method === 'GET') {
@@ -807,10 +987,23 @@ export function createModelHubServer(opts = {}) {
         });
       });
     },
-    stop() {
-      return new Promise((resolvePromise) => {
-        server.close(() => resolvePromise());
-      });
+    stop(stopOpts = {}) {
+      draining = true;
+      const waitMs = Number.isFinite(Number(stopOpts.waitTimeoutMs)) ? Number(stopOpts.waitTimeoutMs) : 60000;
+      return (async () => {
+        if (inFlight.size > 0 && waitMs > 0) {
+          await waitUntilIdle(waitMs);
+        }
+        await new Promise((resolvePromise) => {
+          server.close(() => resolvePromise());
+        });
+      })();
+    },
+    getInFlightCount() {
+      return inFlight.size;
+    },
+    getInFlight() {
+      return snapshotInFlight();
     },
   };
 }

@@ -1615,6 +1615,128 @@ function bindEvents() {
     toast('已刷新', 'ok');
   });
 
+  // 安全退出 / 重启前在途检测弹窗
+  let powerPollTimer = null;
+  function stopPowerPoll() {
+    if (powerPollTimer) {
+      clearInterval(powerPollTimer);
+      powerPollTimer = null;
+    }
+  }
+  function closePowerModal() {
+    stopPowerPoll();
+    $('#power-modal').classList.add('hidden');
+  }
+  async function checkPowerIdle() {
+    const box = $('#power-check-box');
+    const listEl = $('#power-inflight-list');
+    const restartBtn = $('#power-restart-btn');
+    const shutdownBtn = $('#power-shutdown-btn');
+    try {
+      const h = await api('/api/health');
+      const count = Number(h.inFlightCount || 0);
+      const items = Array.isArray(h.inFlight) ? h.inFlight : [];
+      if (count === 0) {
+        box.className = 'probe-result ok';
+        box.innerHTML = '<strong>✓ 检测通过</strong>：当前没有任何正在进行的模型请求，可以安全重启或退出。';
+        listEl.innerHTML = '';
+        restartBtn.disabled = false;
+        shutdownBtn.disabled = false;
+      } else {
+        box.className = 'probe-result err';
+        box.innerHTML = `<strong>⚠️ 检测到 ${count} 个进行中的模型请求</strong>，已锁定退出/重启按钮以防打断任务（每 1.5 秒自动重新检测，空闲后自动解锁）：`;
+        listEl.innerHTML = items.map((it) => {
+          const sessLabel = it.sessionTitle
+            ? `${it.sessionTitle} (${it.session})`
+            : (it.session || '未上报会话 ID');
+          const wsLabel = it.workspace ? `工作区：${it.workspace}` : '';
+          return `
+            <div class="token-item" style="align-items:flex-start;">
+              <div>
+                <div>
+                  <strong>程序：</strong><span class="badge badge-primary">${escapeHtml(it.source || 'unknown')}</span>
+                  <code style="margin-left:6px">${escapeHtml(it.model || '-')}</code>
+                  <span class="muted small" style="margin-left:6px">${it.stream ? 'SSE流式' : '非流式'}</span>
+                </div>
+                <div class="muted small" style="margin-top:4px;word-break:break-all;">
+                  会话：<code>${escapeHtml(sessLabel)}</code>${wsLabel ? ` · ${escapeHtml(wsLabel)}` : ''}
+                </div>
+              </div>
+              <span class="mono-inline small">${fmtMs(it.elapsedMs)}</span>
+            </div>
+          `;
+        }).join('');
+        restartBtn.disabled = true;
+        shutdownBtn.disabled = true;
+      }
+    } catch (err) {
+      box.className = 'probe-result err';
+      box.textContent = `无法连接网关检测状态：${err.message}`;
+      listEl.innerHTML = '';
+      restartBtn.disabled = true;
+      shutdownBtn.disabled = true;
+    }
+  }
+
+  $('#safe-power-btn')?.addEventListener('click', () => {
+    $('#power-modal').classList.remove('hidden');
+    checkPowerIdle();
+    stopPowerPoll();
+    powerPollTimer = setInterval(checkPowerIdle, 1500);
+  });
+  $('#power-close-btn')?.addEventListener('click', closePowerModal);
+  $('#power-cancel-btn')?.addEventListener('click', closePowerModal);
+  $('#power-recheck-btn')?.addEventListener('click', checkPowerIdle);
+
+  $('#power-restart-btn')?.addEventListener('click', async () => {
+    stopPowerPoll();
+    const btn = $('#power-restart-btn');
+    btn.disabled = true;
+    $('#power-shutdown-btn').disabled = true;
+    $('#power-check-box').className = 'probe-result';
+    $('#power-check-box').textContent = '检测通过，正在安全重启 ModelHub，请稍候...';
+    try {
+      await api('/api/admin/restart', { method: 'POST', body: {} });
+      toast('正在重启 ModelHub，稍后自动恢复连接...', 'ok');
+      // 轮询等待新服务就绪后自动刷新页面
+      for (let i = 0; i < 30; i += 1) {
+        await new Promise((r) => setTimeout(r, 400));
+        try {
+          const r = await fetch('/api/health', { signal: AbortSignal.timeout(1000) });
+          if (r.ok) {
+            closePowerModal();
+            await refreshAll();
+            toast('ModelHub 已安全重启并恢复在线', 'ok');
+            return;
+          }
+        } catch { /* 等待重启完成 */ }
+      }
+      $('#power-check-box').textContent = '重启耗时较长，请稍后手动刷新页面。';
+    } catch (err) {
+      toast(`安全重启被拦截：${err.message}`, 'err');
+      checkPowerIdle();
+      powerPollTimer = setInterval(checkPowerIdle, 1500);
+    }
+  });
+
+  $('#power-shutdown-btn')?.addEventListener('click', async () => {
+    stopPowerPoll();
+    try {
+      await api('/api/admin/shutdown', { method: 'POST', body: { mode: 'check' } });
+      $('#power-check-box').className = 'probe-result ok';
+      $('#power-check-box').textContent = '✓ ModelHub 已安全退出。你可以关闭此页面，随时可通过桌面快捷方式重新启动。';
+      $('#power-restart-btn').disabled = true;
+      $('#power-shutdown-btn').disabled = true;
+      $('#health-badge').textContent = '● 已停止';
+      $('#health-badge').className = 'badge badge-muted';
+      toast('ModelHub 已安全退出', 'ok');
+    } catch (err) {
+      toast(`安全退出被拦截：${err.message}`, 'err');
+      checkPowerIdle();
+      powerPollTimer = setInterval(checkPowerIdle, 1500);
+    }
+  });
+
   // 供应商相关
   $('#import-dsh-btn').addEventListener('click', openDshModal);
   $('#dsh-modal-close').addEventListener('click', closeDshModal);

@@ -64,7 +64,10 @@ if (args.help) {
   process.exit(0);
 }
 
-const app = createModelHubServer(args);
+const app = createModelHubServer({
+  ...args,
+  onShutdown: () => process.exit(0),
+});
 
 app.start()
   .then((info) => {
@@ -85,9 +88,20 @@ app.start()
     process.exit(1);
   });
 
+let shuttingDown = false;
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
-    console.log(`\n[modelhub] 收到 ${sig}，正在优雅退出...`);
-    app.stop().then(() => process.exit(0));
+    if (shuttingDown) {
+      console.log('\n[modelhub] 再次收到退出信号，立即退出');
+      process.exit(1);
+    }
+    shuttingDown = true;
+    const active = app.getInFlightCount();
+    if (active > 0) {
+      console.log(`\n[modelhub] 收到 ${sig}，检测到仍有 ${active} 个进行中的模型请求，等待完成后再优雅退出（再次 Ctrl+C 可强制退出）...`);
+    } else {
+      console.log(`\n[modelhub] 收到 ${sig}，当前无在途请求，正在优雅退出...`);
+    }
+    app.stop({ waitTimeoutMs: 120000 }).then(() => process.exit(0));
   });
 }

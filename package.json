@@ -21,13 +21,25 @@
   },
   "keywords": [
     "llm",
-    "openai-compatible",
+    "ai-gateway",
+    "llm-gateway",
     "api-gateway",
+    "openai-api",
+    "openai-compatible",
+    "llm-proxy",
+    "llm-router",
+    "openai-proxy",
+    "api-key-manager",
+    "self-hosted",
     "local-first",
-    "model-router",
-    "failover",
     "deepseek",
-    "ollama"
+    "deepseek-api",
+    "ollama",
+    "cursor",
+    "claude-code",
+    "codex",
+    "nodejs",
+    "zero-dependency"
   ],
   "files": [
     "bin/",
@@ -40,6 +52,7 @@
   ],
   "scripts": {
     "start": "node bin/modelhub.mjs",
+    "restart:safe": "node scripts/safe-restart.mjs",
     "test": "node --test test/"
   }
 }

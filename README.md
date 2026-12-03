@@ -1,5 +1,7 @@
 # ModelHub
 
+> **Zero-dependency local OpenAI-compatible LLM API Gateway & visual manager** — unify DeepSeek, GLM, Gemini, OpenAI, and Ollama keys in one local endpoint (`127.0.0.1:3738/v1`) with alias failover, token/TTFT usage ledger, Client → Workspace → Session model bindings, boot autostart, and companion launch for Cursor / Claude Code / Codex / DSH.
+
 **零外部依赖的本地多端兼容模型 API 管理器与 OpenAI 兼容网关**。
 
 把各家模型接口（DeepSeek 官方/中转、GLM、Gemini OpenAI 兼容端点、OpenAI、本机 Ollama 等）的 Base URL、API Key 与逻辑别名统一收口到本机 `http://127.0.0.1:3738`，避免在每个 IDE、Agent / Harness 或脚本里重复填 Key。
@@ -75,13 +77,14 @@ powershell -ExecutionPolicy Bypass -File .\scripts\launch-modelhub.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\create-shortcut.ps1
 ```
 
-**开机自启与伴随启动（DSH / Codex / Claude 等）：**
+**开机自启、伴随启动与安全无打断重启（DSH / Codex / Claude 等）：**
 - **图形化配置（推荐）**：首次打开 `http://127.0.0.1:3738` 会自动弹出启动向导；之后随时可在 **「⚙️ 网关设置 → 🚀 开机自启与伴随启动」** 中一键开关。
 - **命令行管理（跨平台）**：
   ```bash
   node scripts/setup-autostart.mjs enable-boot                 # 开启无黑框开机静默自启
   node scripts/setup-autostart.mjs enable-companion dsh,codex  # 终端运行 dsh/codex 时自动伴随拉起 ModelHub
   node scripts/with-modelhub.mjs codex                         # 单次伴随包装任意 CLI 命令
+  npm run restart:safe                                         # 检测无在途模型请求后再优雅重启，绝不打断运行中的任务
   ```
 
 启动后访问：
