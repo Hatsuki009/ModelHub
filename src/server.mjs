@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { DEFAULT_HOST, DEFAULT_PORT } from './defaults.mjs';
+import { getVaultStatus, hashPassword, verifyPassword } from './vault.mjs';
 import {
   deleteAlias,
   deleteProvider,
@@ -24,6 +25,8 @@ import {
 } from './store.mjs';
 import { buildCatalog, buildOpenAiModelsList, resolveRoute } from './router.mjs';
 import { checkLocalAuth, detectRequestContext, handleChatCompletions, handleEmbeddings } from './proxy.mjs';
+import { handleAnthropicCountTokens, handleAnthropicMessages } from './anthropic.mjs';
+import { previewPrivacyMask } from './privacy.mjs';
 import { probeChatEndpoint, probeProvider } from './probe.mjs';
 import { appendLedger, clearLedger, queryLedger } from './ledger.mjs';
 import { applyDshImport, defaultDshDir, scanDshConfig } from './dsh-importer.mjs';
@@ -78,6 +81,32 @@ function isLoopbackHost(host) {
   return h === '127.0.0.1' || h === 'localhost' || h === '::1';
 }
 
+function isAllowedHostHeader(hostHeader) {
+  const raw = String(hostHeader ?? '').trim().toLowerCase();
+  if (!raw) return true;
+  // 匹配 127.0.0.1[:port], localhost[:port], [::1][:port]
+  if (/^127\.0\.0\.1(:\d+)?$/.test(raw)) return true;
+  if (/^localhost(:\d+)?$/.test(raw)) return true;
+  if (/^\[::1\](:\d+)?$/.test(raw)) return true;
+  return false;
+}
+
+function parseCookies(req) {
+  const raw = String(req.headers?.cookie ?? '');
+  const out = {};
+  if (!raw) return out;
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+const ADMIN_COOKIE_NAME = 'mh_admin_sid';
+
 function corsHeadersFor(req, settings) {
   const origin = String(req.headers?.origin ?? '').trim();
   if (!origin) return {};
@@ -87,8 +116,8 @@ function corsHeadersFor(req, settings) {
     return {
       'access-control-allow-origin': origin,
       'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'access-control-allow-headers': 'Content-Type, Authorization, X-API-Key, X-ModelHub-Source, X-Client-Source, X-ModelHub-Workspace, X-ModelHub-Session, X-ModelHub-Bypass-Binding',
-      'access-control-expose-headers': 'X-ModelHub-Request-Id, X-ModelHub-Provider, X-ModelHub-Model, X-ModelHub-Fallback, X-ModelHub-Binding, X-ModelHub-Effective-Model',
+      'access-control-allow-headers': 'Content-Type, Authorization, X-API-Key, anthropic-version, anthropic-beta, X-ModelHub-Source, X-Client-Source, X-ModelHub-Workspace, X-ModelHub-Session, X-ModelHub-Bypass-Binding, X-ModelHub-Privacy-Mask',
+      'access-control-expose-headers': 'X-ModelHub-Request-Id, X-ModelHub-Provider, X-ModelHub-Model, X-ModelHub-Fallback, X-ModelHub-Binding, X-ModelHub-Effective-Model, X-ModelHub-Privacy-Masked, X-ModelHub-Protocol-Bridge',
       vary: 'Origin',
     };
   }
@@ -163,6 +192,38 @@ export function createModelHubServer(opts = {}) {
   let draining = false;
   let drainWaiters = [];
 
+  // 本地管理台登录会话与防爆破计数器
+  const adminSessions = new Map(); // sid -> { createdAt, expiresAt }
+  let loginFailCount = 0;
+  let loginLockedUntil = 0;
+
+  function isAdminAuthenticated(req, settings) {
+    if (!settings?.adminAuth?.enabled) return true;
+    const cookies = parseCookies(req);
+    const sid = cookies[ADMIN_COOKIE_NAME];
+    if (!sid) return false;
+    const sess = adminSessions.get(sid);
+    if (!sess) return false;
+    if (Date.now() > sess.expiresAt) {
+      adminSessions.delete(sid);
+      return false;
+    }
+    return true;
+  }
+
+  function issueAdminCookie(settings, remember = true) {
+    const sid = randomBytes(32).toString('hex');
+    const ttlHours = Number(settings?.adminAuth?.sessionTtlHours) || 168;
+    const ttlMs = (remember ? ttlHours : 12) * 3600 * 1000;
+    adminSessions.set(sid, { createdAt: Date.now(), expiresAt: Date.now() + ttlMs });
+    const maxAgePart = remember ? `; Max-Age=${Math.floor(ttlMs / 1000)}` : '';
+    return `${ADMIN_COOKIE_NAME}=${sid}; HttpOnly; SameSite=Strict; Path=/${maxAgePart}`;
+  }
+
+  function clearAdminCookie() {
+    return `${ADMIN_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
+  }
+
   function notifyIfDrained() {
     if (inFlight.size === 0 && drainWaiters.length) {
       const list = drainWaiters;
@@ -218,6 +279,11 @@ export function createModelHubServer(opts = {}) {
     const settings = loadSettings(dataDir);
     const corsHeaders = corsHeadersFor(req, settings);
 
+    // Host 头校验：防御 DNS Rebinding 攻击
+    if (!allowNonLocal && !isAllowedHostHeader(req.headers?.host)) {
+      return sendJson(res, 403, { ok: false, error: '非法 Host 头：ModelHub 仅接受本机回环地址访问' });
+    }
+
     if (req.method === 'OPTIONS') {
       res.writeHead(204, corsHeaders);
       res.end();
@@ -238,6 +304,135 @@ export function createModelHubServer(opts = {}) {
       }
       if (method === 'GET' && pathname === '/app.js') {
         return serveStaticUi(res, 'app.js', 'application/javascript; charset=utf-8');
+      }
+
+      // ================== 本地管理台登录认证 (/api/auth/*) ==================
+      if (pathname === '/api/auth/status' && method === 'GET') {
+        const enabled = Boolean(settings.adminAuth?.enabled);
+        return sendJson(res, 200, {
+          ok: true,
+          enabled,
+          authenticated: isAdminAuthenticated(req, settings),
+          sessionTtlHours: settings.adminAuth?.sessionTtlHours ?? 168,
+          vault: getVaultStatus(dataDir),
+        }, corsHeaders);
+      }
+
+      if (pathname === '/api/auth/login' && method === 'POST') {
+        if (!settings.adminAuth?.enabled) {
+          return sendJson(res, 200, { ok: true, enabled: false, authenticated: true }, corsHeaders);
+        }
+        if (Date.now() < loginLockedUntil) {
+          const waitSec = Math.ceil((loginLockedUntil - Date.now()) / 1000);
+          return sendJson(res, 429, { ok: false, error: `密码连续错误次数过多，请 ${waitSec} 秒后再试` }, corsHeaders);
+        }
+        const body = await readJsonBody(req);
+        const ok = verifyPassword(body?.password, settings.adminAuth.passwordHash);
+        if (!ok) {
+          loginFailCount += 1;
+          if (loginFailCount >= 5) {
+            loginLockedUntil = Date.now() + 30_000;
+            loginFailCount = 0;
+          }
+          return sendJson(res, 401, { ok: false, error: '主密码不正确' }, corsHeaders);
+        }
+        loginFailCount = 0;
+        loginLockedUntil = 0;
+        const cookie = issueAdminCookie(settings, body?.remember !== false);
+        return sendJson(res, 200, {
+          ok: true,
+          enabled: true,
+          authenticated: true,
+        }, { ...corsHeaders, 'set-cookie': cookie });
+      }
+
+      if (pathname === '/api/auth/logout' && method === 'POST') {
+        const cookies = parseCookies(req);
+        if (cookies[ADMIN_COOKIE_NAME]) adminSessions.delete(cookies[ADMIN_COOKIE_NAME]);
+        return sendJson(res, 200, { ok: true, authenticated: false }, { ...corsHeaders, 'set-cookie': clearAdminCookie() });
+      }
+
+      if (pathname === '/api/auth/setup' && method === 'POST') {
+        if (settings.adminAuth?.enabled) {
+          return sendJson(res, 400, { ok: false, error: '已设置本地登录密码，请使用修改密码功能' }, corsHeaders);
+        }
+        const body = await readJsonBody(req);
+        const pwHash = hashPassword(body?.password);
+        const ttlHours = Number(body?.sessionTtlHours) || settings.adminAuth?.sessionTtlHours || 168;
+        const saved = updateSettings(dataDir, {
+          _allowAuthPatch: true,
+          adminAuth: { enabled: true, passwordHash: pwHash, sessionTtlHours: ttlHours },
+        });
+        adminSessions.clear();
+        const cookie = issueAdminCookie(saved, true);
+        return sendJson(res, 200, {
+          ok: true,
+          enabled: true,
+          authenticated: true,
+          settings: publicSettings(saved),
+        }, { ...corsHeaders, 'set-cookie': cookie });
+      }
+
+      if (pathname === '/api/auth/change-password' && method === 'POST') {
+        if (!isAdminAuthenticated(req, settings)) {
+          return sendJson(res, 401, { ok: false, authRequired: true, error: '请先登录 ModelHub 本地管理台' }, corsHeaders);
+        }
+        const body = await readJsonBody(req);
+        if (!verifyPassword(body?.currentPassword, settings.adminAuth?.passwordHash)) {
+          return sendJson(res, 401, { ok: false, error: '当前密码不正确' }, corsHeaders);
+        }
+        const pwHash = hashPassword(body?.newPassword);
+        const saved = updateSettings(dataDir, {
+          _allowAuthPatch: true,
+          adminAuth: {
+            enabled: true,
+            passwordHash: pwHash,
+            sessionTtlHours: Number(body?.sessionTtlHours) || settings.adminAuth?.sessionTtlHours || 168,
+          },
+        });
+        adminSessions.clear();
+        const cookie = issueAdminCookie(saved, true);
+        return sendJson(res, 200, {
+          ok: true,
+          enabled: true,
+          authenticated: true,
+          settings: publicSettings(saved),
+        }, { ...corsHeaders, 'set-cookie': cookie });
+      }
+
+      if (pathname === '/api/auth/disable' && method === 'POST') {
+        if (!isAdminAuthenticated(req, settings)) {
+          return sendJson(res, 401, { ok: false, authRequired: true, error: '请先登录 ModelHub 本地管理台' }, corsHeaders);
+        }
+        const body = await readJsonBody(req);
+        if (!verifyPassword(body?.currentPassword, settings.adminAuth?.passwordHash)) {
+          return sendJson(res, 401, { ok: false, error: '当前密码不正确，无法关闭登录保护' }, corsHeaders);
+        }
+        const saved = updateSettings(dataDir, {
+          _allowAuthPatch: true,
+          adminAuth: { enabled: false, passwordHash: '', sessionTtlHours: settings.adminAuth?.sessionTtlHours || 168 },
+        });
+        adminSessions.clear();
+        return sendJson(res, 200, {
+          ok: true,
+          enabled: false,
+          authenticated: true,
+          settings: publicSettings(saved),
+        }, { ...corsHeaders, 'set-cookie': clearAdminCookie() });
+      }
+
+      // ================== 管理接口统一登录门禁（若开启主密码） ==================
+      const isPublicLocalApi = (
+        (pathname === '/api/health' && method === 'GET')
+        || (pathname === '/api/catalog' && method === 'GET')
+        || (pathname === '/api/bindings/resolve' && method === 'GET')
+      );
+      if (pathname.startsWith('/api/') && !isPublicLocalApi && !isAdminAuthenticated(req, settings)) {
+        return sendJson(res, 401, {
+          ok: false,
+          authRequired: true,
+          error: '管理台已开启主密码保护，请先登录解锁',
+        }, corsHeaders);
       }
 
       // ================== OpenAI 兼容网关 (/v1/*) ==================
@@ -326,6 +521,64 @@ export function createModelHubServer(opts = {}) {
             aliases,
             settings,
             source: requestContext.clientId,
+            corsHeaders,
+          });
+        } finally {
+          inFlight.delete(trackId);
+          notifyIfDrained();
+        }
+      }
+
+      // ================== Anthropic Messages 兼容网关 (/v1/messages) ==================
+      if (pathname === '/v1/messages/count_tokens' && method === 'POST') {
+        const auth = checkLocalAuth(req, settings);
+        if (!auth.ok) {
+          return sendJson(res, 401, { type: 'error', error: { type: 'authentication_error', message: auth.error } }, corsHeaders);
+        }
+        const body = await readJsonBody(req);
+        return handleAnthropicCountTokens(res, body, corsHeaders);
+      }
+
+      if (pathname === '/v1/messages' && method === 'POST') {
+        if (draining) {
+          return sendJson(res, 503, {
+            type: 'error',
+            error: { type: 'overloaded_error', message: 'ModelHub 正在准备优雅退出，暂不接受新模型请求，请稍后重试' },
+          }, corsHeaders);
+        }
+        const auth = checkLocalAuth(req, settings);
+        if (!auth.ok) {
+          return sendJson(res, 401, {
+            type: 'error',
+            error: { type: 'authentication_error', message: auth.error },
+          }, corsHeaders);
+        }
+        const body = await readJsonBody(req);
+        const providers = loadProviders(dataDir);
+        const aliases = loadAliases(dataDir);
+        const requestContext = detectRequestContext(req, settings, auth.matchedLabel);
+        const trackId = ++inFlightSeq;
+        inFlight.set(trackId, {
+          endpoint: '/v1/messages',
+          source: requestContext.clientId,
+          workspace: requestContext.workspaceKey || '',
+          session: requestContext.sessionKey || '',
+          sessionTitle: lookupSessionTitle(requestContext.clientId, requestContext.sessionKey),
+          model: String(body?.model ?? ''),
+          stream: Boolean(body?.stream),
+          startedAt: Date.now(),
+        });
+        try {
+          return await handleAnthropicMessages({
+            req,
+            res,
+            body,
+            dataDir,
+            providers,
+            aliases,
+            settings,
+            source: requestContext.clientId,
+            requestContext,
             corsHeaders,
           });
         } finally {
@@ -463,9 +716,11 @@ export function createModelHubServer(opts = {}) {
             host,
             port: actualPort,
             gatewayUrl: `http://${host}:${actualPort}/v1`,
+            anthropicBaseUrl: `http://${host}:${actualPort}`,
             uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
             dataDir,
           },
+          vault: getVaultStatus(dataDir),
           providers: providers.map(publicProvider),
           aliases,
           settings: publicSettings(settings),
@@ -921,6 +1176,12 @@ export function createModelHubServer(opts = {}) {
       if (pathname === '/api/ledger' && method === 'DELETE') {
         const removed = clearLedger(dataDir);
         return sendJson(res, 200, { ok: true, removedFiles: removed }, corsHeaders);
+      }
+
+      if (pathname === '/api/privacy/preview' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = previewPrivacyMask(body?.text ?? '', body?.config ?? settings.privacyMask);
+        return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
       }
 
       // --- 网关设置与本地令牌 ---

@@ -6,6 +6,19 @@ export const DEFAULT_PORT = 3738;
 export const DEFAULT_SETTINGS = {
   schema: 1,
   onboardingDone: false,
+  adminAuth: {
+    enabled: false,
+    passwordHash: '',
+    sessionTtlHours: 168, // 默认记住登录 7 天
+  },
+  privacyMask: {
+    enabled: false,
+    maskApiKeys: true,
+    maskPrivateKeys: true,
+    maskCredentials: true,
+    maskEmails: false,
+    maskPhones: false,
+  },
   requireLocalToken: false,
   localTokens: [],
   defaultTimeoutMs: 90000,

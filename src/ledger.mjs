@@ -48,6 +48,7 @@ export function appendLedger(dataDir, entry) {
     completionTokens: Number.isFinite(Number(entry?.completionTokens)) ? Math.max(0, Math.round(Number(entry.completionTokens))) : 0,
     totalTokens: Number.isFinite(Number(entry?.totalTokens)) ? Math.max(0, Math.round(Number(entry.totalTokens))) : 0,
     usageSource: String(entry?.usageSource ?? 'none'), // 'upstream' | 'estimated' | 'none'
+    maskedCount: Number.isFinite(Number(entry?.maskedCount)) ? Math.max(0, Math.round(Number(entry.maskedCount))) : 0,
     fallbackUsed: Boolean(entry?.fallbackUsed),
     attempts: Number.isFinite(Number(entry?.attempts)) ? Math.max(1, Math.round(Number(entry.attempts))) : 1,
     error: entry?.error ? String(entry.error).slice(0, 300) : '',

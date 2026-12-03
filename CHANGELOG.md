@@ -2,6 +2,32 @@
 
 All notable changes to **ModelHub** will be documented in this file.
 
+## [0.3.0] - 2026-12-03
+
+### 新增（Added）
+- **静态加密保险库（AES-256-GCM + Windows DPAPI + 权限收紧）**：
+  - 新增 `src/vault.mjs`：`data/providers.json` 中的所有 `apiKey` 与 `data/settings.json` 中的 `localTokens` 均以 AES-256-GCM 密文落盘（`enc:v1:...`），磁盘不再出现任何明文密钥；
+  - Windows 下主密钥自动经 `ProtectedData` (`CurrentUser` DPAPI) 封存至 `data/.vault.key`，POSIX 与 Windows 同步收紧敏感目录与文件权限；
+  - 100% 向下兼容旧版明文配置文件，首次加载自动透明加密迁移。
+- **可选本地主密码登录系统**：
+  - 新增 `/api/auth/{status,login,logout,setup,change-password,disable}` 与前端全屏毛玻璃解锁界、顶栏 `🔒 锁定` 按钮和设置页主密码管理面板；
+  - 采用 `scrypt` 哈希、`HttpOnly; SameSite=Strict` 会话 Cookie、连续输错 5 次锁定 30 秒防爆破机制；开启后保护全部管理 API 与页面，同时不影响本机 `/v1/*` 网关调用。
+- **本地 Prompt 敏感信息脱敏与回复自动还原（On-device Privacy Masking）**：
+  - 新增 `src/privacy.mjs`：发往上游前在内存自动替换 API Keys、PEM 私钥块、URL/配置凭据、邮箱、手机号为语义一致占位符（`__MH_KEY_1__` 等），收到非流式与 **SSE 跨分片流式** 回复（含 `content`、`reasoning_content`、`tool_calls` 参数）后自动还原原文；
+  - 设置页内置分类开关与实时本地试测预览盒，支持请求头 `X-ModelHub-Privacy-Mask: on|off` 单次动态控制，响应头附带 `X-ModelHub-Privacy-Masked` 计数，账本仅记录脱敏次数、绝不落盘正文。
+- **Anthropic Messages API 双向协议桥接（`/v1/messages`）**：
+  - 新增 `src/anthropic.mjs`：完整支持 `POST /v1/messages`（非流式 + 完整 Anthropic SSE 事件状态机、`system`、`tools`、`tool_use`、`tool_result`、`thinking`、多模态图片）及 `POST /v1/messages/count_tokens`，让 **Claude Code** 等 Anthropic 生态客户端直连 ModelHub 并路由至任意 OpenAI 兼容上游；
+  - 与三级绑定、主备容灾 Failover、本地隐私脱敏还原、在途请求追踪和实测用量账本无缝融合。
+- **安全防误杀退出/重启弹窗与静默后台常驻**：
+  - 新增在途请求（程序 / 工作区 / 会话）实时追踪、`POST /api/admin/shutdown`、`POST /api/admin/restart`、管理台安全重启/退出检测弹窗与 `npm run restart:safe`（`scripts/safe-restart.mjs`）；
+  - 新增 `scripts/launch-modelhub-silent.vbs` 与 `data/modelhub.log` 静默后台常驻日志，关闭浏览器页面不再中断网关服务。
+
+### 安全加固与测试（Security & Testing）
+- 新增 **`Host` 头白名单校验**，在默认本机模式下拦截非回环 `Host` 请求，防御 DNS Rebinding 攻击。
+- 新增 `test/vault.test.mjs` 与 `test/v030-features.test.mjs`，自动化测试覆盖扩展至 **23/23 全部通过**。
+
+---
+
 ## [0.2.0] - 2026-12-03
 
 ### 新增（Added）

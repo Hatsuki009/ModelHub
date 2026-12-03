@@ -10,6 +10,13 @@ import {
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { DEFAULT_ALIASES, DEFAULT_PROVIDERS, DEFAULT_SETTINGS } from './defaults.mjs';
+import { normalizePrivacyMaskConfig } from './privacy.mjs';
+import {
+  decryptSecret,
+  encryptSecret,
+  hardenPathPermissions,
+  isEncryptedValue,
+} from './vault.mjs';
 
 export function localIsoNow(d = new Date()) {
   const pad = (n) => String(n).padStart(2, '0');
@@ -23,12 +30,15 @@ export function localIsoNow(d = new Date()) {
   );
 }
 
-export function atomicWriteJson(filePath, obj) {
-  mkdirSync(dirname(filePath), { recursive: true });
+export function atomicWriteJson(filePath, obj, { sensitive = false } = {}) {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  if (sensitive) hardenPathPermissions(dir, { isDir: true });
   const rand = randomBytes(4).toString('hex');
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${rand}`;
-  writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
+  writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, sensitive ? { encoding: 'utf8', mode: 0o600 } : 'utf8');
   renameSync(tmp, filePath);
+  if (sensitive) hardenPathPermissions(filePath, { isDir: false });
 }
 
 export function safeReadJson(filePath, fallback) {
@@ -103,22 +113,47 @@ export function settingsPath(dataDir) {
 
 export function ensureDataDir(dataDir) {
   mkdirSync(dataDir, { recursive: true });
+  hardenPathPermissions(dataDir, { isDir: true });
 }
 
 export function loadProviders(dataDir) {
   const fp = providersPath(dataDir);
   const saved = safeReadJson(fp, null);
   if (Array.isArray(saved)) {
-    return saved.map((p) => normalizeProviderRecord(p));
+    let needsMigration = false;
+    const list = saved.map((p) => {
+      const rec = normalizeProviderRecord(p);
+      if (rec.apiKey) {
+        if (isEncryptedValue(rec.apiKey)) {
+          try {
+            rec.apiKey = decryptSecret(dataDir, rec.apiKey);
+          } catch {
+            // 若解密失败保留空串避免把密文当作 Bearer 发往上游
+            rec.apiKey = '';
+          }
+        } else {
+          needsMigration = true;
+        }
+      }
+      return rec;
+    });
+    if (needsMigration) {
+      try { saveProviders(dataDir, list); } catch { /* 迁移失败不影响本次读取 */ }
+    }
+    return list;
   }
   const initial = DEFAULT_PROVIDERS.map((p) => normalizeProviderRecord(p));
-  atomicWriteJson(fp, initial);
+  saveProviders(dataDir, initial);
   return initial;
 }
 
 export function saveProviders(dataDir, list) {
   const clean = list.map((p) => normalizeProviderRecord(p));
-  atomicWriteJson(providersPath(dataDir), clean);
+  const encryptedForDisk = clean.map((p) => ({
+    ...p,
+    apiKey: p.apiKey ? encryptSecret(dataDir, p.apiKey) : '',
+  }));
+  atomicWriteJson(providersPath(dataDir), encryptedForDisk, { sensitive: true });
   return clean;
 }
 
@@ -310,9 +345,22 @@ export function normalizeSettings(raw) {
     ? merged.corsOrigins.map((s) => String(s ?? '').trim()).filter(Boolean)
     : DEFAULT_SETTINGS.corsOrigins;
 
+  const adminAuthRaw = merged.adminAuth && typeof merged.adminAuth === 'object' ? merged.adminAuth : {};
+  const passwordHash = String(adminAuthRaw.passwordHash ?? '').trim();
+  const ttlRaw = Number(adminAuthRaw.sessionTtlHours);
+  const sessionTtlHours = Number.isFinite(ttlRaw) && ttlRaw >= 1 && ttlRaw <= 24 * 365
+    ? Math.round(ttlRaw)
+    : DEFAULT_SETTINGS.adminAuth.sessionTtlHours;
+
   return {
     schema: 1,
     onboardingDone: Boolean(merged.onboardingDone),
+    adminAuth: {
+      enabled: Boolean(adminAuthRaw.enabled && passwordHash),
+      passwordHash,
+      sessionTtlHours,
+    },
+    privacyMask: normalizePrivacyMaskConfig(merged.privacyMask),
     requireLocalToken: Boolean(merged.requireLocalToken),
     localTokens,
     defaultTimeoutMs: Number.isFinite(Number(merged.defaultTimeoutMs)) && Number(merged.defaultTimeoutMs) >= 1000
@@ -329,14 +377,41 @@ export function normalizeSettings(raw) {
   };
 }
 
+function saveSettingsEncrypted(dataDir, norm) {
+  const forDisk = {
+    ...norm,
+    localTokens: norm.localTokens.map((t) => ({
+      label: t.label,
+      token: t.token ? encryptSecret(dataDir, t.token) : '',
+    })),
+  };
+  atomicWriteJson(settingsPath(dataDir), forDisk, { sensitive: true });
+}
+
 export function loadSettings(dataDir) {
   const fp = settingsPath(dataDir);
   const saved = safeReadJson(fp, null);
   if (saved && typeof saved === 'object') {
-    return normalizeSettings(saved);
+    const norm = normalizeSettings(saved);
+    let needsMigration = false;
+    norm.localTokens = norm.localTokens.map((t) => {
+      if (t.token && isEncryptedValue(t.token)) {
+        try {
+          return { ...t, token: decryptSecret(dataDir, t.token) };
+        } catch {
+          return { ...t, token: '' };
+        }
+      }
+      if (t.token) needsMigration = true;
+      return t;
+    }).filter((t) => t.token);
+    if (needsMigration) {
+      try { saveSettingsEncrypted(dataDir, norm); } catch { /* ignore */ }
+    }
+    return norm;
   }
   const initial = normalizeSettings(DEFAULT_SETTINGS);
-  atomicWriteJson(fp, initial);
+  saveSettingsEncrypted(dataDir, initial);
   return initial;
 }
 
@@ -344,6 +419,11 @@ export function publicSettings(s) {
   const norm = normalizeSettings(s);
   return {
     ...norm,
+    adminAuth: {
+      enabled: Boolean(norm.adminAuth?.enabled && norm.adminAuth?.passwordHash),
+      hasPassword: Boolean(norm.adminAuth?.passwordHash),
+      sessionTtlHours: norm.adminAuth?.sessionTtlHours ?? 168,
+    },
     localTokens: norm.localTokens.map((t) => ({
       label: t.label,
       tokenMasked: maskKey(t.token),
@@ -355,6 +435,17 @@ export function publicSettings(s) {
 export function updateSettings(dataDir, patch) {
   const current = loadSettings(dataDir);
   const nextRaw = { ...current, ...(patch && typeof patch === 'object' ? patch : {}) };
+  // 绝不允许通过通用 settings 接口直接篡改 adminAuth.passwordHash（必须走专用 auth 接口）
+  if (patch && typeof patch === 'object' && patch.adminAuth && patch._allowAuthPatch !== true) {
+    nextRaw.adminAuth = {
+      ...current.adminAuth,
+      ...(Number.isFinite(Number(patch.adminAuth.sessionTtlHours))
+        ? { sessionTtlHours: Number(patch.adminAuth.sessionTtlHours) }
+        : {}),
+    };
+  }
+  delete nextRaw._allowAuthPatch;
+
   // 如果前端未显式更新 localTokens，则保留原有令牌（避免脱敏对象覆盖真实令牌）
   if (!Array.isArray(patch?.localTokens)) {
     nextRaw.localTokens = current.localTokens;
@@ -366,6 +457,6 @@ export function updateSettings(dataDir, patch) {
         : { token: it.token.trim(), label: String(it.label ?? 'default').trim() || 'default' }));
   }
   const next = normalizeSettings(nextRaw);
-  atomicWriteJson(settingsPath(dataDir), next);
+  saveSettingsEncrypted(dataDir, next);
   return next;
 }

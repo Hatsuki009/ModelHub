@@ -1,8 +1,8 @@
 # ModelHub
 
-> **Zero-dependency local OpenAI-compatible LLM API Gateway & visual manager** — unify DeepSeek, GLM, Gemini, OpenAI, and Ollama keys in one local endpoint (`127.0.0.1:3738/v1`) with alias failover, token/TTFT usage ledger, Client → Workspace → Session model bindings, boot autostart, and companion launch for Cursor / Claude Code / Codex / DSH.
+> **Zero-dependency local OpenAI & Anthropic-compatible LLM API Gateway & visual manager** — unify DeepSeek, GLM, Gemini, OpenAI, and Ollama keys in one local endpoint (`127.0.0.1:3738`) with **AES-256-GCM + DPAPI encrypted key vault**, **optional local master-password lock**, **on-device prompt secret/PII masking & streaming restore**, **Anthropic `/v1/messages` protocol bridge (for Claude Code)**, alias failover, token/TTFT usage ledger, Client → Workspace → Session model bindings, and safe zero-interruption restart.
 
-**零外部依赖的本地多端兼容模型 API 管理器与 OpenAI 兼容网关**。
+**零外部依赖的本地多端兼容模型 API 管理器与 OpenAI / Anthropic 双协议网关**。
 
 把各家模型接口（DeepSeek 官方/中转、GLM、Gemini OpenAI 兼容端点、OpenAI、本机 Ollama 等）的 Base URL、API Key 与逻辑别名统一收口到本机 `http://127.0.0.1:3738`，避免在每个 IDE、Agent / Harness 或脚本里重复填 Key。
 
@@ -10,25 +10,31 @@
 
 ## 核心特性
 
-1. **标准 OpenAI 兼容本地网关（`http://127.0.0.1:3738/v1`）**
-   - 完整支持 `GET /v1/models`、`POST /v1/chat/completions`（流式 SSE 与非流式，原样透传 `reasoning_content` / `tool_calls`）及 `POST /v1/embeddings`。
-   - 默认严格绑定回环地址 `127.0.0.1`，不对外网/局域网暴露。
-2. **零构建本地可视化管理界面**
-   - 纯 Node.js ESM（零第三方 npm 依赖，Node `>= 18` 开箱即用），浏览器打开 `http://127.0.0.1:3738` 即可操作。
-   - **供应商与密钥**：集中增删改查、启停开关、一键连通测速与上游模型拉取；真实 API Key 仅以原子写入落盘在本地 `data/providers.json`（受 `.gitignore` 严格保护），**前端永不明文回显**。
+1. **双协议本地网关：OpenAI (`/v1/*`) + Anthropic Messages (`/v1/messages`)**
+   - **OpenAI 兼容**：完整支持 `GET /v1/models`、`POST /v1/chat/completions`（流式 SSE 与非流式，原样透传 `reasoning_content` / `tool_calls`）及 `POST /v1/embeddings`。
+   - **Anthropic Messages 协议桥接**：原生支持 `POST /v1/messages`（流式 SSE / 非流式 / `system` / `tools` / `tool_use` / `tool_result` / `thinking`）与 `POST /v1/messages/count_tokens`，让 **Claude Code** 等 Anthropic 生态客户端无缝跑在 DeepSeek、GLM、Gemini、Ollama 或任意 OpenAI 兼容上游上。
+   - 默认严格绑定回环地址 `127.0.0.1`，并内置 **`Host` 头白名单防 DNS Rebinding 校验**。
+2. **安全密钥保险库 + 可选本地主密码登录锁**
+   - **静态加密落盘**：`data/providers.json` 的 API Key 与 `data/settings.json` 的本地访问令牌全部采用 **AES-256-GCM** 加密存储；主密钥在 Windows 上由当前用户 **DPAPI** 封存，在 POSIX 上收紧为 `0600` 权限，且自动兼容并透明迁移旧版明文配置。
+   - **可选本地主密码保护**：支持在「⚙️ 网关设置」设置一个易记的主密码锁住管理台与管理 API（`scrypt` 哈希、`HttpOnly; SameSite=Strict` 会话 Cookie、连续输错 5 次自动锁定 30 秒防爆破），同时不影响本机 `/v1/*` 模型调用。
+3. **本地隐私脱敏与回复自动还原（On-device Secret / PII Masking）**
+   - 可在设置页一键开启（单次请求亦可通过 `X-ModelHub-Privacy-Mask: on|off` 覆盖）：发往上游前在本地内存自动识别并替换 API Key、PEM 私钥、URL/配置凭据、邮箱、手机号为语义一致占位符（如 `__MH_KEY_1__`）；收到上游回复（含 **SSE 跨分片流式** 与 `tool_calls` 参数）后无缝还原回原文，映射表仅驻单次请求内存，绝不落盘。
+4. **零构建本地可视化管理界面与无黑框后台常驻**
+   - 纯 Node.js ESM（零第三方 npm 依赖，Node `>= 18` 开箱即用），浏览器打开 `http://127.0.0.1:3738` 即可操作；关掉网页不中断网关。
+   - **安全重启 / 退出检测弹窗**：点击顶栏「⏻ 重启 / 退出」或执行 `npm run restart:safe` 时，先检测在途模型请求，如有活跃任务精确提示具体程序与会话并锁定操作，绝不误杀打断正在运行的 Agent 任务。
    - **从 DSH 一键只读导入**：自动扫描本机 `~/.dsh/.credentials.yaml` 与 `profiles/*/cordis.patch.yml`，脱敏预览并勾选导入供应商与密钥，绝不改动 DSH 原文件。
-3. **逻辑别名与自动主备切换（Failover）**
+5. **逻辑别名与自动主备切换（Failover）**
    - 三层模型解析：`逻辑别名（如 chat-fast / chat-pro / extract-cheap）` → `显式寻址（providerId/model）` → `直名匹配`。
    - 支持为每个逻辑别名配置主路线与多个备选节点，主上游连接失败、超时或命中 `408/429/5xx` 自动容灾降级。
-4. **客户端 → 工作区 → 会话 三级默认模型管理**
+6. **客户端 → 工作区 → 会话 三级默认模型管理**
    - 继承优先级：**会话单独指定 ＞ 工作区默认 ＞ 客户端默认 ＞ 沿用请求原模型**。
    - 会话默认按所属工作区运行，改动工作区默认模型后自动批量跟随；单个会话也可随时覆盖或一键恢复默认。
    - 支持一键**只读**发现本机 DSH（`~/.dsh/sessions`）与 fishmem Studio 会话（Node `>= 22.15` 原生 zstd 还原真实工作区路径、标题与当前使用模型，**绝不改动任何 DSH 会话原文件**）。
    - 支持一键将 ModelHub 全部逻辑别名与已启用供应商模型同步注册到 DSH 的 `modelhub` 统一网关提供商（写前自动备份 `cordis.patch.yml`），实现所有请求一致经由 ModelHub 转发与记账。
    - 支持 `GET /api/bindings/resolve?client=&workspace=&session=&register=1` 返回毫秒级修订号 `bindingRevision`，供外部桥接/Agent（如 `qq-bridge`）在发消息前通过官方接口毫秒级热同步模型，并内置可选的 `qq-bridge` 模型线路一键托管/还原与活跃会话对照面板。
-5. **实测用量、耗时与来源账本**
-   - 按月追加落盘 `data/ledger-YYYY-MM.jsonl`，仅记录元数据（时间、来源、模型、实际路由、首字延迟 TTFT、总耗时、实测/估算 Token、主备切换状态），**默认不保存对话正文**。
-   - 支持 `X-ModelHub-Source` 请求头与 API Key 前缀（如 `mh-cursor`、`mh-dsh`、`mh-fishmem-studio`）自动区分多端来源。
+7. **实测用量、耗时与来源账本**
+   - 按月追加落盘 `data/ledger-YYYY-MM.jsonl`，仅记录元数据（时间、来源、模型、实际路由、首字延迟 TTFT、总耗时、实测/估算 Token 及诚实标注 `upstream` / `estimated`、脱敏次数、主备切换状态），**默认不保存对话正文**。
+   - 支持 `X-ModelHub-Source` 请求头与 API Key 前缀（如 `mh-claude-code`、`mh-cursor`、`mh-dsh`、`mh-fishmem-studio`）自动区分多端来源。
 
 ---
 
@@ -94,6 +100,19 @@ powershell -ExecutionPolicy Bypass -File .\scripts\create-shortcut.ps1
 ---
 
 ## 多端接入示例
+
+### Claude Code / Anthropic SDK（`/v1/messages` 协议桥接）
+直接将 `ANTHROPIC_BASE_URL` 指向 ModelHub，即可用 Claude Code 无缝驱动 DeepSeek / GLM / Gemini / Ollama 或任意逻辑别名：
+```powershell
+# PowerShell
+$env:ANTHROPIC_BASE_URL="http://127.0.0.1:3738"
+$env:ANTHROPIC_AUTH_TOKEN="mh-claude-code"
+claude --model chat-pro
+```
+```bash
+# Bash / Zsh
+ANTHROPIC_BASE_URL=http://127.0.0.1:3738 ANTHROPIC_AUTH_TOKEN=mh-claude-code claude --model chat-pro
+```
 
 ### Cursor / OpenAI 兼容 IDE
 - **Override OpenAI Base URL**：`http://127.0.0.1:3738/v1`

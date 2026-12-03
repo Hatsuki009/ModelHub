@@ -2,6 +2,8 @@
 
 const state = {
   health: null,
+  vault: null,
+  auth: { enabled: false, authenticated: true },
   providers: [],
   aliases: [],
   settings: null,
@@ -100,9 +102,45 @@ async function copyText(text, label = '已复制') {
   }
 }
 
+function showAuthGate(errMsg = '') {
+  const gate = $('#auth-gate');
+  if (!gate) return;
+  gate.classList.remove('hidden');
+  const errEl = $('#auth-login-error');
+  if (errEl) {
+    if (errMsg) {
+      errEl.textContent = errMsg;
+      errEl.classList.remove('hidden');
+    } else {
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
+    }
+  }
+  setTimeout(() => $('#auth-login-password')?.focus(), 40);
+}
+
+function hideAuthGate() {
+  $('#auth-gate')?.classList.add('hidden');
+  const pw = $('#auth-login-password');
+  if (pw) pw.value = '';
+  const errEl = $('#auth-login-error');
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+}
+
+function updateLockButton() {
+  const btn = $('#admin-lock-btn');
+  if (!btn) return;
+  const enabled = Boolean(state.settings?.adminAuth?.enabled || state.auth?.enabled);
+  btn.classList.toggle('hidden', !enabled);
+}
+
 async function api(path, opts = {}) {
   const init = {
     method: opts.method || 'GET',
+    credentials: 'same-origin',
     headers: { 'content-type': 'application/json' },
   };
   if (opts.body !== undefined) {
@@ -110,6 +148,11 @@ async function api(path, opts = {}) {
   }
   const res = await fetch(path, init);
   const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+  if (res.status === 401 && data.authRequired) {
+    state.auth = { enabled: true, authenticated: false };
+    showAuthGate();
+    throw new Error(data.error || '请先输入主密码解锁管理台');
+  }
   if (!res.ok || data.ok === false) {
     throw new Error(data.error || `请求失败 (${res.status})`);
   }
@@ -121,18 +164,25 @@ async function refreshAll() {
   try {
     const data = await api('/api/state');
     state.health = data.health;
+    state.vault = data.vault || null;
     state.providers = data.providers || [];
     state.aliases = data.aliases || [];
     state.settings = data.settings || {};
+    state.auth = {
+      enabled: Boolean(state.settings?.adminAuth?.enabled),
+      authenticated: true,
+    };
     state.catalog = data.catalog || {};
     state.bindings = data.bindings || { clients: [] };
     state.quickStats = data.quickStats || {};
 
     $('#gateway-url').textContent = state.health.gatewayUrl;
     $('#health-badge').textContent = `● 运行中 · v${state.health.version}`;
+    $('#health-badge').className = 'badge badge-ok';
     $('#stat-ready-aliases').textContent = `${state.catalog.readyAliasCount ?? 0} / ${state.aliases.length}`;
     $('#stat-today-req').textContent = fmtNum(state.quickStats?.today?.requests ?? 0);
     $('#stat-today-tok').textContent = fmtNum(state.quickStats?.today?.totalTokens ?? 0);
+    updateLockButton();
 
     renderProviders();
     renderAliases();
@@ -144,6 +194,7 @@ async function refreshAll() {
     populateLedgerFilters();
     maybeShowOnboarding();
   } catch (err) {
+    if (state.auth?.enabled && !state.auth?.authenticated) return;
     $('#health-badge').textContent = '● 离线';
     $('#health-badge').className = 'badge badge-danger';
     toast(`加载状态失败：${err.message}`, 'err');
@@ -1354,12 +1405,14 @@ function renderLedgerTable(rows, total) {
     const timeShort = String(r.ts || '').replace('T', ' ').slice(5, 19);
     const usageTag = r.usageSource === 'estimated' ? ' <span class="muted small">(估)</span>' : '';
     const fbTag = r.fallbackUsed ? ' <span class="badge badge-warn">切备</span>' : '';
+    const maskTag = r.maskedCount > 0 ? ` <span class="badge badge-ok" title="本地脱敏并在回包时自动还原">🛡️×${r.maskedCount}</span>` : '';
+    const protoTag = r.endpoint === '/v1/messages' ? ' <span class="badge badge-muted" title="Anthropic Messages 协议桥接">Anthropic</span>' : '';
     return `
       <tr>
         <td class="mono-inline">${escapeHtml(timeShort)}</td>
-        <td><span class="badge badge-primary">${escapeHtml(r.source || 'unknown')}</span></td>
+        <td><span class="badge badge-primary">${escapeHtml(r.source || 'unknown')}</span>${protoTag}</td>
         <td><code>${escapeHtml(r.requestedModel || '-')}</code></td>
-        <td>${escapeHtml(r.providerId || '-')}/${escapeHtml(r.upstreamModel || '-')}${fbTag}</td>
+        <td>${escapeHtml(r.providerId || '-')}/${escapeHtml(r.upstreamModel || '-')}${fbTag}${maskTag}</td>
         <td>${r.stream ? 'SSE 流' : '非流式'}</td>
         <td class="mono-inline">${r.ttftMs != null ? `${fmtMs(r.ttftMs)} / ` : ''}${fmtMs(r.latencyMs)}</td>
         <td class="mono-inline">${fmtNum(r.promptTokens)} / ${fmtNum(r.completionTokens)} / <strong>${fmtNum(r.totalTokens)}</strong>${usageTag}</td>
@@ -1376,10 +1429,16 @@ function renderLedgerTable(rows, total) {
 // ==================== TAB 4: 多端接入指南 ====================
 function renderConnect() {
   const gw = state.health?.gatewayUrl || 'http://127.0.0.1:3738/v1';
+  const anthBase = state.health?.anthropicBaseUrl || gw.replace(/\/v1\/?$/, '');
   const aliasIds = state.aliases.filter((a) => a.enabled !== false).map((a) => a.id);
   const firstAlias = aliasIds[0] || 'chat-fast';
 
   const cards = [
+    {
+      title: 'Claude Code / Anthropic SDK（/v1/messages 协议桥接）',
+      desc: '直接将 Claude Code 指向 ModelHub，底层自动双向转译为 OpenAI 协议，无缝跑 DeepSeek / GLM / Gemini / Ollama 及主备容灾与隐私脱敏。',
+      code: `# PowerShell\n$env:ANTHROPIC_BASE_URL="${anthBase}"\n$env:ANTHROPIC_AUTH_TOKEN="mh-claude-code"\nclaude --model ${firstAlias}\n\n# Bash / Zsh\nANTHROPIC_BASE_URL=${anthBase} ANTHROPIC_AUTH_TOKEN=mh-claude-code claude --model ${firstAlias}`,
+    },
     {
       title: 'fishmem Studio（http://127.0.0.1:3737）',
       desc: '直接作为单个 OpenAI 兼容 Provider 接入，或点击 fishmem Studio 内的「一键接入 ModelHub」。',
@@ -1463,6 +1522,133 @@ function renderSettings() {
       });
     });
   }
+
+  renderSecurityAndPrivacy();
+}
+
+function renderSecurityAndPrivacy() {
+  const s = state.settings || {};
+  const v = state.vault || {};
+  const auth = s.adminAuth || {};
+
+  // 1. 加密保险库状态
+  const vaultBadge = $('#vault-status-badge');
+  const vaultDesc = $('#vault-status-desc');
+  if (vaultBadge) {
+    const protLabel = v.protection === 'dpapi'
+      ? 'AES-256-GCM · DPAPI'
+      : (v.protection === 'env' ? 'AES-256-GCM · ENV' : 'AES-256-GCM · 0600');
+    vaultBadge.textContent = `● ${protLabel}`;
+    vaultBadge.className = 'badge badge-ok';
+  }
+  if (vaultDesc && v.protection) {
+    const protExplain = v.protection === 'dpapi'
+      ? '主密钥已由当前 Windows 用户 DPAPI 封存，其他用户无法读取。'
+      : (v.protection === 'env'
+          ? '主密钥由环境变量 MODELHUB_MASTER_KEY 提供。'
+          : '主密钥与密文文件已收紧为仅当前用户可读写（0600）。');
+    vaultDesc.innerHTML = `所有供应商 API Key 与本地访问令牌均使用 <strong>AES-256-GCM</strong> 静态加密落盘；${escapeHtml(protExplain)}开启本地主密码后，打开管理台与管理 API 需输入密码解锁（不影响本机 <code>/v1/*</code> 模型转发）。`;
+  }
+
+  // 2. 本地主密码管理面板
+  const authBody = $('#admin-auth-body');
+  if (authBody) {
+    if (!auth.enabled) {
+      authBody.innerHTML = `
+        <div class="probe-result" style="margin:0;">当前状态：<strong>未启用主密码</strong>（本机浏览器可直接打开管理台）。设置一个易记的主密码即可锁住管理台。</div>
+        <div class="form-row-2">
+          <label class="field">
+            <span>设置主密码 <small class="muted">（至少 4 位）</small></span>
+            <input type="password" class="input" id="auth-setup-pw1" autocomplete="new-password" placeholder="输入主密码..." />
+          </label>
+          <label class="field">
+            <span>确认主密码</span>
+            <input type="password" class="input" id="auth-setup-pw2" autocomplete="new-password" placeholder="再次输入确认..." />
+          </label>
+        </div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-auth-setup">🔐 开启主密码保护</button>
+          <span class="muted small">忘记密码时，可编辑本地 <code>data/settings.json</code> 将 <code>adminAuth.enabled</code> 改为 <code>false</code> 恢复。</span>
+        </div>
+      `;
+      $('#btn-auth-setup')?.addEventListener('click', async () => {
+        const p1 = $('#auth-setup-pw1').value;
+        const p2 = $('#auth-setup-pw2').value;
+        if (!p1 || p1.length < 4) return toast('主密码长度至少 4 位', 'err');
+        if (p1 !== p2) return toast('两次输入的密码不一致', 'err');
+        try {
+          await api('/api/auth/setup', { method: 'POST', body: { password: p1 } });
+          toast('本地主密码保护已开启', 'ok');
+          await refreshAll();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+    } else {
+      authBody.innerHTML = `
+        <div class="probe-result ok" style="margin:0;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span><strong>✓ 主密码保护已开启</strong>（HttpOnly 会话 Cookie · 连续错 5 次锁定 30 秒）</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-auth-lock-now">🔒 立即锁定</button>
+        </div>
+        <div class="form-row-2">
+          <label class="field">
+            <span>当前主密码</span>
+            <input type="password" class="input" id="auth-cur-pw" autocomplete="current-password" placeholder="输入当前密码..." />
+          </label>
+          <label class="field">
+            <span>新主密码 <small class="muted">（修改时填写）</small></span>
+            <input type="password" class="input" id="auth-new-pw" autocomplete="new-password" placeholder="至少 4 位新密码..." />
+          </label>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-auth-change">修改主密码</button>
+          <button type="button" class="btn btn-danger-outline btn-sm" id="btn-auth-disable">关闭密码保护</button>
+        </div>
+      `;
+      $('#btn-auth-lock-now')?.addEventListener('click', lockAdminNow);
+      $('#btn-auth-change')?.addEventListener('click', async () => {
+        const currentPassword = $('#auth-cur-pw').value;
+        const newPassword = $('#auth-new-pw').value;
+        if (!currentPassword) return toast('请先输入当前主密码', 'err');
+        if (!newPassword || newPassword.length < 4) return toast('新密码长度至少 4 位', 'err');
+        try {
+          await api('/api/auth/change-password', { method: 'POST', body: { currentPassword, newPassword } });
+          toast('主密码已更新', 'ok');
+          await refreshAll();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+      $('#btn-auth-disable')?.addEventListener('click', async () => {
+        const currentPassword = $('#auth-cur-pw').value;
+        if (!currentPassword) return toast('请先在上方输入当前主密码以确认关闭', 'err');
+        if (!confirm('确定关闭本地主密码登录保护吗？（静态 AES-256-GCM 加密仍会保持开启）')) return;
+        try {
+          await api('/api/auth/disable', { method: 'POST', body: { currentPassword } });
+          toast('已关闭主密码登录保护', 'ok');
+          await refreshAll();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+    }
+  }
+
+  // 3. 本地隐私脱敏与还原面板
+  const pm = s.privacyMask || {};
+  const pmBadge = $('#privacy-status-badge');
+  if (pmBadge) {
+    pmBadge.textContent = pm.enabled ? '● 已开启' : '未开启';
+    pmBadge.className = `badge ${pm.enabled ? 'badge-ok' : 'badge-muted'}`;
+  }
+  if ($('#pm-enabled')) $('#pm-enabled').checked = Boolean(pm.enabled);
+  if ($('#pm-apiKeys')) $('#pm-apiKeys').checked = pm.maskApiKeys !== false;
+  if ($('#pm-privateKeys')) $('#pm-privateKeys').checked = pm.maskPrivateKeys !== false;
+  if ($('#pm-credentials')) $('#pm-credentials').checked = pm.maskCredentials !== false;
+  if ($('#pm-emails')) $('#pm-emails').checked = Boolean(pm.maskEmails);
+  if ($('#pm-phones')) $('#pm-phones').checked = Boolean(pm.maskPhones);
+}
+
+async function lockAdminNow() {
+  try {
+    await api('/api/auth/logout', { method: 'POST', body: {} });
+  } catch { /* ignore */ }
+  state.auth = { enabled: true, authenticated: false };
+  showAuthGate();
 }
 
 async function refreshAutostartStatus() {
@@ -2136,6 +2322,92 @@ function bindEvents() {
       toast(err.message, 'err');
     }
   });
+
+  // 顶栏锁定与登录解锁表单
+  $('#admin-lock-btn')?.addEventListener('click', lockAdminNow);
+  $('#auth-login-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const pw = $('#auth-login-password').value;
+    const remember = $('#auth-login-remember').checked;
+    const btn = $('#auth-login-submit');
+    const errEl = $('#auth-login-error');
+    btn.disabled = true;
+    errEl.classList.add('hidden');
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ password: pw, remember }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data.ok === false) {
+        errEl.textContent = data.error || '登录失败';
+        errEl.classList.remove('hidden');
+        $('#auth-login-password').select();
+        return;
+      }
+      state.auth = { enabled: true, authenticated: true };
+      hideAuthGate();
+      toast('已解锁 ModelHub 管理台', 'ok');
+      await refreshAll();
+      autoSyncBindingsOnOpen(true);
+    } catch (err) {
+      errEl.textContent = err.message || '网络异常';
+      errEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // 本地隐私脱敏策略保存与实时预览
+  const collectPrivacyConfig = () => ({
+    enabled: Boolean($('#pm-enabled')?.checked),
+    maskApiKeys: Boolean($('#pm-apiKeys')?.checked),
+    maskPrivateKeys: Boolean($('#pm-privateKeys')?.checked),
+    maskCredentials: Boolean($('#pm-credentials')?.checked),
+    maskEmails: Boolean($('#pm-emails')?.checked),
+    maskPhones: Boolean($('#pm-phones')?.checked),
+  });
+
+  $('#privacy-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/api/settings', {
+        method: 'POST',
+        body: { privacyMask: collectPrivacyConfig() },
+      });
+      toast('本地隐私脱敏策略已保存', 'ok');
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('#pm-fill-sample-btn')?.addEventListener('click', () => {
+    $('#pm-sample-input').value = '请帮我排查连接问题：OPENAI_API_KEY=sk-proj-demo9876543210abcdef1234567890，数据库 postgres://admin:Sup3rS3cret!@10.0.0.5/app，联系 dev@example.com。';
+  });
+
+  $('#pm-test-btn')?.addEventListener('click', async () => {
+    const text = $('#pm-sample-input').value.trim();
+    const outBox = $('#pm-preview-output');
+    if (!text) return toast('请先输入或填入一段测试文本', 'err');
+    outBox.classList.remove('hidden');
+    outBox.textContent = '正在本地试测...';
+    try {
+      const res = await api('/api/privacy/preview', {
+        method: 'POST',
+        body: { text, config: collectPrivacyConfig() },
+      });
+      outBox.innerHTML = `
+        <div><strong>命中敏感项：</strong>${res.uniqueSecrets} 个（共替换 ${res.replacements} 处） · 还原校验：${res.roundTripOk ? '<span class="badge badge-ok">✓ 100% 一致</span>' : '<span class="badge badge-danger">异常</span>'}</div>
+        <div style="margin-top:6px;"><strong>发往上游（已脱敏）：</strong><br /><code>${escapeHtml(res.masked)}</code></div>
+        <div style="margin-top:6px;"><strong>本地回包（已还原）：</strong><br /><code>${escapeHtml(res.restored)}</code></div>
+      `;
+    } catch (err) {
+      outBox.textContent = `试测失败：${err.message}`;
+    }
+  });
 }
 
 let onboardingShownThisLoad = false;
@@ -2208,11 +2480,27 @@ async function finishOnboarding(apply) {
   }
 }
 
+async function bootApp() {
+  try {
+    const res = await fetch('/api/auth/status', { credentials: 'same-origin' });
+    const st = await res.json().catch(() => ({ ok: false }));
+    if (st.ok && st.enabled && !st.authenticated) {
+      state.auth = { enabled: true, authenticated: false };
+      state.vault = st.vault || null;
+      showAuthGate();
+      return;
+    }
+    state.auth = { enabled: Boolean(st.enabled), authenticated: true };
+  } catch {
+    // 若检查失败，交由 refreshAll 正常处理离线提示
+  }
+  await refreshAll();
+  // 打开页面即自动后台同步本机 DSH 会话当前模型与接入状态
+  autoSyncBindingsOnOpen(true);
+}
+
 bindEvents();
 $('#ob-close-btn')?.addEventListener('click', () => finishOnboarding(false));
 $('#ob-skip-btn')?.addEventListener('click', () => finishOnboarding(false));
 $('#ob-apply-btn')?.addEventListener('click', () => finishOnboarding(true));
-refreshAll().then(() => {
-  // 打开页面即自动后台同步本机 DSH 会话当前模型与接入状态
-  autoSyncBindingsOnOpen(true);
-});
+bootApp();

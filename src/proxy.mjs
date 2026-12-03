@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { appendLedger } from './ledger.mjs';
 import { resolveRoute } from './router.mjs';
 import { loadBindings, resolveEffectiveBinding, upsertSession, upsertWorkspace } from './bindings.mjs';
+import { createPrivacyContext } from './privacy.mjs';
 
 export function buildUpstreamUrl(baseUrl, pathSuffix) {
   const cleanBase = String(baseUrl ?? '').trim().replace(/\/+$/, '');
@@ -67,6 +68,8 @@ export function detectSource(req, settings, matchedLabel = '') {
   }
 
   const ua = String(req.headers?.['user-agent'] ?? '').toLowerCase();
+  if (ua.includes('claude-code') || ua.includes('claude-cli')) return 'claude-code';
+  if (ua.includes('anthropic')) return 'anthropic-sdk';
   if (ua.includes('fishmem')) return 'fishmem';
   if (ua.includes('cursor')) return 'cursor';
   if (ua.includes('dsh')) return 'dsh';
@@ -110,7 +113,7 @@ export function detectRequestContext(req, settings, matchedLabel = '') {
   return { clientId: source, workspaceKey, sessionKey, bypassBinding };
 }
 
-function maybeAutoRegisterContext(dataDir, ctx) {
+export function maybeAutoRegisterContext(dataDir, ctx) {
   try {
     if (!ctx.clientId || ctx.clientId === 'unknown') return;
     if (ctx.workspaceKey && ctx.sessionKey) {
@@ -144,7 +147,7 @@ export function estimateTokensFromText(text) {
   return Math.max(1, Math.ceil(cjk / 1.5 + ascii / 4));
 }
 
-function estimatePromptTokens(body) {
+export function estimatePromptTokens(body) {
   if (!body || typeof body !== 'object') return 0;
   if (Array.isArray(body.messages)) {
     let text = '';
@@ -163,7 +166,7 @@ function estimatePromptTokens(body) {
   return 0;
 }
 
-function buildUpstreamHeaders(provider, isStream) {
+export function buildUpstreamHeaders(provider, isStream) {
   const headers = {
     'content-type': 'application/json',
     accept: isStream ? 'text/event-stream' : 'application/json',
@@ -177,13 +180,13 @@ function buildUpstreamHeaders(provider, isStream) {
   return headers;
 }
 
-function shouldFailoverStatus(status, settings) {
+export function shouldFailoverStatus(status, settings) {
   if (!settings?.enableFailover) return false;
   const list = Array.isArray(settings.failoverStatuses) ? settings.failoverStatuses : [408, 429, 500, 502, 503, 504];
   return list.includes(Number(status));
 }
 
-function extractErrorSnippet(rawText, status) {
+export function extractErrorSnippet(rawText, status) {
   const s = String(rawText ?? '').trim();
   if (!s) return `HTTP ${status}`;
   try {
@@ -276,6 +279,16 @@ export async function handleChatCompletions({
     ? route.candidates.slice(0, 1)
     : route.candidates;
 
+  // 本地隐私脱敏与回复还原（仅在开启时生效；未命中任何敏感值时下游零拷贝直传）
+  const privacy = createPrivacyContext(
+    settings?.privacyMask,
+    req.headers?.['x-modelhub-privacy-mask'],
+  );
+  const effectiveBody = privacy.enabled ? privacy.maskOpenAiBody(body) : body;
+  const privacyHeaders = privacy.enabled
+    ? { 'x-modelhub-privacy-masked': String(privacy.secretCount) }
+    : {};
+
   let lastFailure = null;
 
   for (let i = 0; i < candidates.length; i += 1) {
@@ -287,7 +300,7 @@ export async function handleChatCompletions({
     const attemptStart = Date.now();
     const timeoutMs = provider.timeoutMs || settings?.defaultTimeoutMs || 90000;
 
-    const upstreamPayload = { ...body, model: upstreamModel };
+    const upstreamPayload = { ...effectiveBody, model: upstreamModel };
     if (
       isStream
       && settings?.includeUsageOnStream !== false
@@ -361,6 +374,7 @@ export async function handleChatCompletions({
       const metaHeaders = {
         ...corsHeaders,
         ...bindingHeaders,
+        ...privacyHeaders,
         'x-modelhub-request-id': requestId,
         'x-modelhub-provider': provider.id,
         'x-modelhub-model': upstreamModel,
@@ -383,11 +397,52 @@ export async function handleChatCompletions({
         const decoder = new TextDecoder('utf-8');
         const reader = upstreamRes.body?.getReader();
 
+        const needUnmask = privacy.secretCount > 0;
+        const contentUnmasker = needUnmask ? privacy.createStreamUnmasker() : null;
+        const reasoningUnmasker = needUnmask ? privacy.createStreamUnmasker() : null;
+        const toolArgUnmaskers = new Map();
+        let lastChunkTemplate = null;
+        let flushed = false;
+
+        const flushUnmaskers = () => {
+          if (!needUnmask || flushed || res.writableEnded) return;
+          flushed = true;
+          const tailContent = contentUnmasker ? contentUnmasker.flush() : '';
+          const tailReasoning = reasoningUnmasker ? reasoningUnmasker.flush() : '';
+          const tailTools = [];
+          for (const [idx, um] of toolArgUnmaskers.entries()) {
+            const t = um.flush();
+            if (t) tailTools.push({ index: idx, function: { arguments: t } });
+          }
+          if (!tailContent && !tailReasoning && tailTools.length === 0) return;
+          const delta = {};
+          if (tailContent) delta.content = tailContent;
+          if (tailReasoning) delta.reasoning_content = tailReasoning;
+          if (tailTools.length) delta.tool_calls = tailTools;
+          const synthetic = {
+            id: lastChunkTemplate?.id || requestId,
+            object: lastChunkTemplate?.object || 'chat.completion.chunk',
+            created: lastChunkTemplate?.created || Math.floor(Date.now() / 1000),
+            model: lastChunkTemplate?.model || upstreamModel,
+            choices: [{ index: 0, delta, finish_reason: null }],
+          };
+          res.write(`data: ${JSON.stringify(synthetic)}\n\n`);
+        };
+
         const processSseLine = (line) => {
           const trimmed = line.trim();
-          if (!trimmed.startsWith('data:')) return;
+          if (!trimmed.startsWith('data:')) {
+            if (needUnmask && !res.writableEnded) res.write(`${line}\n`);
+            return;
+          }
           const dataStr = trimmed.slice(5).trim();
-          if (!dataStr || dataStr === '[DONE]') return;
+          if (!dataStr || dataStr === '[DONE]') {
+            if (needUnmask) {
+              flushUnmaskers();
+              if (!res.writableEnded) res.write(`${line}\n`);
+            }
+            return;
+          }
           try {
             const chunk = JSON.parse(dataStr);
             if (chunk?.usage && typeof chunk.usage === 'object') {
@@ -402,8 +457,38 @@ export async function handleChatCompletions({
             } else if (delta?.tool_calls && ttftMs === null) {
               ttftMs = Date.now() - attemptStart;
             }
+
+            if (needUnmask) {
+              lastChunkTemplate = chunk;
+              if (delta && typeof delta === 'object') {
+                if (typeof delta.content === 'string') {
+                  delta.content = contentUnmasker.push(delta.content);
+                }
+                if (typeof delta.reasoning_content === 'string') {
+                  delta.reasoning_content = reasoningUnmasker.push(delta.reasoning_content);
+                }
+                if (Array.isArray(delta.tool_calls)) {
+                  for (const tc of delta.tool_calls) {
+                    if (tc?.function && typeof tc.function.arguments === 'string') {
+                      const idx = Number.isInteger(tc.index) ? tc.index : 0;
+                      let um = toolArgUnmaskers.get(idx);
+                      if (!um) {
+                        um = privacy.createStreamUnmasker();
+                        toolArgUnmaskers.set(idx, um);
+                      }
+                      tc.function.arguments = um.push(tc.function.arguments);
+                    }
+                  }
+                }
+              }
+              if (choice?.finish_reason) {
+                flushUnmaskers();
+              }
+              if (!res.writableEnded) res.write(`data: ${JSON.stringify(chunk)}\n`);
+            }
           } catch {
             // 忽略非 JSON SSE 行
+            if (needUnmask && !res.writableEnded) res.write(`${line}\n`);
           }
         };
 
@@ -413,7 +498,7 @@ export async function handleChatCompletions({
               const { done, value } = await reader.read();
               if (done) break;
               if (value && value.byteLength) {
-                if (!res.writableEnded) {
+                if (!needUnmask && !res.writableEnded) {
                   res.write(Buffer.from(value));
                 }
                 lineBuffer += decoder.decode(value, { stream: true });
@@ -424,6 +509,7 @@ export async function handleChatCompletions({
             }
             lineBuffer += decoder.decode();
             if (lineBuffer) processSseLine(lineBuffer);
+            if (needUnmask) flushUnmaskers();
           }
           if (!res.writableEnded) res.end();
 
@@ -461,6 +547,7 @@ export async function handleChatCompletions({
             completionTokens,
             totalTokens,
             usageSource,
+            maskedCount: privacy.secretCount,
             fallbackUsed,
             attempts: i + 1,
           });
@@ -491,6 +578,7 @@ export async function handleChatCompletions({
 
       // 非流式 2xx
       const rawText = await upstreamRes.text();
+      let responseText = rawText;
       let promptTokens = 0;
       let completionTokens = 0;
       let totalTokens = 0;
@@ -509,6 +597,9 @@ export async function handleChatCompletions({
           completionTokens = estimateTokensFromText(outText);
           totalTokens = promptTokens + completionTokens;
           usageSource = totalTokens > 0 ? 'estimated' : 'none';
+        }
+        if (privacy.secretCount > 0) {
+          responseText = JSON.stringify(privacy.unmaskOpenAiResponse(parsed));
         }
       } catch {
         // 原样透传非 JSON
@@ -532,6 +623,7 @@ export async function handleChatCompletions({
         completionTokens,
         totalTokens,
         usageSource,
+        maskedCount: privacy.secretCount,
         fallbackUsed,
         attempts: i + 1,
       });
@@ -540,7 +632,7 @@ export async function handleChatCompletions({
         'content-type': upstreamRes.headers.get('content-type') || 'application/json; charset=utf-8',
         ...metaHeaders,
       });
-      res.end(rawText);
+      res.end(responseText);
       return;
     } catch (err) {
       const msg = err?.name === 'AbortError'

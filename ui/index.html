@@ -39,6 +39,7 @@
           <strong id="stat-today-tok">-</strong>
         </div>
         <button class="btn btn-secondary" id="global-refresh-btn" type="button">↻ 刷新</button>
+        <button class="btn btn-secondary hidden" id="admin-lock-btn" type="button" title="立即锁定管理台，需重新输入主密码">🔒 锁定</button>
         <button class="btn btn-danger-outline" id="safe-power-btn" type="button" title="检测无进行中的模型请求后再安全重启或退出">⏻ 重启 / 退出</button>
       </div>
     </header>
@@ -329,6 +330,56 @@
           </div>
         </div>
 
+        <div class="settings-grid" style="margin-top:14px;">
+          <!-- 卡片：加密保险库与本地主密码登录 -->
+          <div class="card" id="security-auth-card">
+            <div class="card-title-row">
+              <h3>🔐 加密保险库与本地登录密码</h3>
+              <span class="badge badge-ok" id="vault-status-badge">AES-256-GCM</span>
+            </div>
+            <p class="muted small" id="vault-status-desc" style="margin:6px 0 12px">
+              所有供应商 API Key 与本地访问令牌均使用 AES-256-GCM 静态加密落盘，主密钥受系统用户凭据保护。开启本地主密码后，打开管理台与管理 API 需输入密码解锁（不影响本机 <code>/v1/*</code> 模型调用）。
+            </p>
+            <div id="admin-auth-body" class="settings-form"></div>
+          </div>
+
+          <!-- 卡片：本地 Prompt 隐私脱敏与还原 -->
+          <div class="card" id="privacy-mask-card">
+            <div class="card-title-row">
+              <h3>🛡️ 本地隐私脱敏与回复还原</h3>
+              <span class="badge badge-muted" id="privacy-status-badge">未开启</span>
+            </div>
+            <p class="muted small" style="margin:6px 0 12px">
+              发往上游模型前，在本地内存自动将 Prompt 中的密钥/私钥/凭据替换为占位符（如 <code>__MH_KEY_1__</code>），收到回复（含 SSE 流式）后无缝还原，映射表绝不落盘。
+            </p>
+            <form id="privacy-form" class="settings-form">
+              <label class="switch-row">
+                <div>
+                  <strong>启用本地隐私脱敏与自动还原</strong>
+                  <div class="muted small">单次请求也可通过请求头 <code>X-ModelHub-Privacy-Mask: on|off</code> 动态覆盖</div>
+                </div>
+                <input type="checkbox" id="pm-enabled" />
+              </label>
+              <div class="check-row" style="flex-wrap:wrap;gap:10px 16px;">
+                <label class="check-inline"><input type="checkbox" id="pm-apiKeys" checked /> API Keys (<code>sk-</code> / <code>ghp_</code> / <code>AIza</code> 等)</label>
+                <label class="check-inline"><input type="checkbox" id="pm-privateKeys" checked /> PEM 私钥块</label>
+                <label class="check-inline"><input type="checkbox" id="pm-credentials" checked /> URL/配置密码凭据</label>
+                <label class="check-inline"><input type="checkbox" id="pm-emails" /> 电子邮箱</label>
+                <label class="check-inline"><input type="checkbox" id="pm-phones" /> 手机号</label>
+              </div>
+              <div class="form-actions" style="display:flex;gap:8px;align-items:center;">
+                <button class="btn btn-primary btn-sm" type="submit">保存脱敏策略</button>
+                <button class="btn btn-secondary btn-sm" id="pm-fill-sample-btn" type="button">填入测试文本</button>
+                <button class="btn btn-secondary btn-sm" id="pm-test-btn" type="button">⚡ 本地试测脱敏/还原</button>
+              </div>
+            </form>
+            <div style="margin-top:10px;">
+              <textarea id="pm-sample-input" class="textarea mono-input" rows="2" placeholder="输入含敏感信息的测试文本（如 API_KEY=sk-test1234567890abcdef123456），点击上方按钮本地预览脱敏与还原效果..."></textarea>
+              <div id="pm-preview-output" class="probe-box hidden" style="margin-top:8px;"></div>
+            </div>
+          </div>
+        </div>
+
         <div class="card" style="margin-top:14px;" id="autostart-card">
           <div class="card-title-row">
             <h3>🚀 开机自启与伴随启动（DSH / Codex / Claude 等）</h3>
@@ -590,6 +641,33 @@
           <button class="btn btn-primary" id="power-restart-btn" type="button" disabled>🔄 确认安全重启</button>
           <button class="btn btn-danger-outline" id="power-shutdown-btn" type="button" disabled>⏻ 确认安全退出</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 全屏遮罩：本地主密码登录解锁 ==================== -->
+  <div class="auth-gate hidden" id="auth-gate">
+    <div class="auth-card">
+      <div class="auth-card-head">
+        <div class="brand-logo" aria-hidden="true">MH</div>
+        <div>
+          <h2 style="margin:0;font-size:18px;">ModelHub 管理台已锁定</h2>
+          <div class="muted small">请输入本地主密码解锁管理界面（本机模型转发通道不受影响）</div>
+        </div>
+      </div>
+      <form id="auth-login-form" class="settings-form" style="margin-top:16px;">
+        <label class="field">
+          <span>主密码</span>
+          <input type="password" class="input" id="auth-login-password" autocomplete="current-password" required placeholder="输入本地主密码..." />
+        </label>
+        <label class="check-inline">
+          <input type="checkbox" id="auth-login-remember" checked /> 在本机浏览器记住登录状态
+        </label>
+        <div id="auth-login-error" class="probe-result err hidden"></div>
+        <button class="btn btn-primary" id="auth-login-submit" type="submit" style="width:100%;justify-content:center;">🔓 解锁进入管理台</button>
+      </form>
+      <div class="muted small" style="margin-top:12px;text-align:center;">
+        AES-256-GCM 静态加密 · 仅监听本机回环地址
       </div>
     </div>
   </div>
