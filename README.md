@@ -32,11 +32,30 @@
 
 ## 快速开始
 
-### 1. 环境要求
-- Node.js `>= 18`（推荐 `>= 22.15` 以启用原生 zstd 解析 DSH 会话元数据）
-- 零 `npm install`，克隆即可运行
+### 方式一：让你的 AI Agent 一键部署（推荐）
 
-### 2. 启动服务
+直接复制下面任一段指令发给你的 AI（Cursor / Claude Code / DSH / Antigravity 等带终端权限的 Agent），即可自动完成克隆、测试与启动：
+
+**通用版（Windows / macOS / Linux）：**
+```text
+请帮我在本机部署并启动开源本地模型 API 管理器 ModelHub（https://github.com/Hatsuki009/ModelHub.git）：
+1. 检查本机 Node.js 版本（需 >= 18，推荐 >= 22.15）；
+2. 克隆仓库到本地合适目录（零第三方依赖，无需 npm install）；
+3. 运行 `npm test` 确认全部测试通过；
+4. 后台启动 `node bin/modelhub.mjs --host 127.0.0.1 --port 3738`（Windows 可运行 `scripts/launch-modelhub.ps1` 与 `scripts/create-shortcut.ps1` 建桌面图标）；
+5. 验证 `http://127.0.0.1:3738/api/health` 返回 200 后，告诉我打开 `http://127.0.0.1:3738` 配置 API Key，并将客户端 OpenAI Base URL 指向 `http://127.0.0.1:3738/v1`。
+```
+
+**DSH 用户版（只读导入已有供应商，绝不私改 `~/.dsh` 原文件）：**
+```text
+请克隆 https://github.com/Hatsuki009/ModelHub.git 到本地（零依赖，无需 npm install），跑通 `npm test` 后后台启动 `http://127.0.0.1:3738`（Windows 可运行 `scripts/launch-modelhub.ps1` 和 `scripts/create-shortcut.ps1`），验证 `/api/health` 正常后：
+1. 不要主动修改我本机 ~/.dsh 下的原文件；
+2. 引导我打开 http://127.0.0.1:3738，在「供应商与密钥」点「从 DSH 一键导入」只读导入供应商，再按需在「会话默认模型」点「同步模型清单到 DSH」接入 modelhub 统一网关。
+```
+
+### 方式二：手动命令行启动
+
+- **环境要求**：Node.js `>= 18`（推荐 `>= 22.15` 以启用原生 zstd 解析 DSH 会话元数据），零 `npm install`，克隆即可运行。
 
 **跨平台命令行（Windows / macOS / Linux）：**
 ```bash

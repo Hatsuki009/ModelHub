@@ -1398,6 +1398,11 @@ function renderConnect() {
       desc: '支持标准 OpenAI SDK，可通过 X-ModelHub-Source 请求头或 mh-<来源> Key 精确打标。',
       code: `curl ${gw}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer mh-curl-test" \\\n  -d '{"model":"${firstAlias}","messages":[{"role":"user","content":"你好"}]}'`,
     },
+    {
+      title: '🤖 分享给别人 · 让 AI 一键部署 ModelHub',
+      desc: '把这段话发给朋友，粘贴给任意带终端权限的 AI Agent 即可自动克隆、跑测试并在本机拉起 ModelHub。',
+      code: `请克隆 https://github.com/Hatsuki009/ModelHub.git 到本地（纯 Node.js >= 18 零依赖，无需 npm install），跑通 npm test 后在后台启动到 http://127.0.0.1:3738 并验证 /api/health 可用，Windows 顺手跑一下 scripts/create-shortcut.ps1 建个桌面快捷方式，完成后告诉我怎么访问和接入。`,
+    },
   ];
 
   $('#connect-grid').innerHTML = cards.map((c, idx) => `
