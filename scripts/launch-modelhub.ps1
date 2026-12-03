@@ -39,17 +39,20 @@ if (-not $nodeCmd) {
   exit 1
 }
 
-# 另起一个最小化窗口常驻跑网关服务，方便需要时查看日志或关闭
-$proc = Start-Process -FilePath $nodeCmd `
-  -ArgumentList @("bin/modelhub.mjs", "--host", $BindHost, "--port", "$Port", "--no-open") `
+# 彻底静默无窗口后台拉起服务（不占任务栏窗口，关掉浏览器网页也绝不断开网关）
+$ensureScript = Join-Path $PSScriptRoot "ensure-modelhub.mjs"
+$env:MODELHUB_HOST = $BindHost
+$env:MODELHUB_PORT = "$Port"
+Start-Process -FilePath $nodeCmd `
+  -ArgumentList @($ensureScript, "--quiet") `
   -WorkingDirectory $RepoRoot `
-  -WindowStyle Minimized `
-  -PassThru
+  -WindowStyle Hidden `
+  -Wait
 
-# 最多等待 6 秒直到端口就绪
-for ($i = 0; $i -lt 24; $i++) {
-  Start-Sleep -Milliseconds 250
+# 最多再确认等待 4 秒直到端口就绪
+for ($i = 0; $i -lt 16; $i++) {
   if (Test-ModelHubReady) { break }
+  Start-Sleep -Milliseconds 250
 }
 
 if (-not $NoBrowser) {

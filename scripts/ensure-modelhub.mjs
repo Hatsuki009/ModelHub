@@ -6,7 +6,8 @@
 //   2. 未运行则以 detached + windowsHide 方式后台拉起 bin/modelhub.mjs，等待就绪后退出
 
 import { spawn } from 'node:child_process';
-import { dirname, resolve } from 'node:path';
+import { mkdirSync, openSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -15,6 +16,7 @@ const BIN_ENTRY = resolve(REPO_ROOT, 'bin', 'modelhub.mjs');
 
 const host = process.env.MODELHUB_HOST || '127.0.0.1';
 const port = Number(process.env.MODELHUB_PORT || 3738);
+const dataDir = process.env.MODELHUB_DATA_DIR ? resolve(process.env.MODELHUB_DATA_DIR) : resolve(REPO_ROOT, 'data');
 const healthUrl = `http://${host}:${port}/api/health`;
 const quiet = process.argv.includes('--quiet') || process.argv.includes('-q');
 
@@ -29,20 +31,30 @@ async function isReady(timeoutMs = 1200) {
 
 async function main() {
   if (await isReady(1000)) {
-    if (!quiet) console.log(`[modelhub] 已在运行: http://${host}:${port}`);
+    if (!quiet) console.log(`[modelhub] 已在后台静默运行: http://${host}:${port}`);
     return;
   }
 
   const childArgs = [BIN_ENTRY, '--host', host, '--port', String(port), '--no-open'];
   if (process.env.MODELHUB_DATA_DIR) {
-    childArgs.push('--data-dir', process.env.MODELHUB_DATA_DIR);
+    childArgs.push('--data-dir', dataDir);
+  }
+
+  // 无窗口后台常驻，日志静默落盘到 data/modelhub.log（不占任务栏窗口，防误关）
+  let stdio = 'ignore';
+  try {
+    mkdirSync(dataDir, { recursive: true });
+    const logFd = openSync(join(dataDir, 'modelhub.log'), 'a');
+    stdio = ['ignore', logFd, logFd];
+  } catch {
+    stdio = 'ignore';
   }
 
   const child = spawn(process.execPath, childArgs, {
     cwd: REPO_ROOT,
     detached: true,
     windowsHide: true,
-    stdio: 'ignore',
+    stdio,
     env: process.env,
   });
   child.unref();
