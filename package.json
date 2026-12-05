@@ -1,6 +1,6 @@
 {
   "name": "modelhub",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Zero-dependency local OpenAI & Anthropic-compatible LLM API gateway with AES-256-GCM/DPAPI encrypted vault, local login lock, on-device prompt privacy masking, alias failover, and Client/Workspace/Session model bindings.",
   "license": "MIT",
   "type": "module",

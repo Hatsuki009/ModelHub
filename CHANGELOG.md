@@ -2,6 +2,14 @@
 
 All notable changes to **ModelHub** will be documented in this file.
 
+## [0.3.1] - 2026-12-05
+
+### 优化与新增（Improved & Added）
+- **Windows 完全无黑框静默启动**：通过 `scripts/launch-modelhub-silent.vbs` 与最小化快捷方式启动，彻底消除控制台闪烁窗口，后台稳定常驻。
+- **多 Bot / 记忆核反代零侵入接管模式**：支持通过原生逻辑别名 + 主备 Failover 链无缝串联本地记忆反代（如 `fishmem` `/p/<personaId>/s/<sessionId>/v1`）与云端上游，实现单向无环路由与反代离线毫秒级自动直连降级，不侵入任何客户端插件源码。
+
+---
+
 ## [0.3.0] - 2026-12-03
 
 ### 新增（Added）
