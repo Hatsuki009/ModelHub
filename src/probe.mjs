@@ -1,6 +1,7 @@
 // modelhub/src/probe.mjs —— 供应商一键测速连通与上游模型列表拉取
 
 import { buildUpstreamUrl } from './proxy.mjs';
+import { isAgyCliProvider, probeAgyCliProvider } from './agy-upstream.mjs';
 
 function makeHeaders(provider, isJson = false) {
   const headers = {
@@ -20,6 +21,9 @@ function makeHeaders(provider, isJson = false) {
  * 拉取上游 `/models` 列表并测速。
  */
 export async function probeModelsEndpoint(provider, timeoutMs = 12000) {
+  if (isAgyCliProvider(provider)) {
+    return probeAgyCliProvider(provider, timeoutMs);
+  }
   const started = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error(`探测超时 (${timeoutMs}ms)`)), timeoutMs);
@@ -78,6 +82,9 @@ export async function probeModelsEndpoint(provider, timeoutMs = 12000) {
  * 发一次极小 chat/completions 探测真实推理可用性与耗时。
  */
 export async function probeChatEndpoint(provider, model, timeoutMs = 15000) {
+  if (isAgyCliProvider(provider)) {
+    return probeAgyCliProvider(provider, timeoutMs);
+  }
   const targetModel = String(model || provider.models?.[0] || '').trim();
   if (!targetModel) {
     return {

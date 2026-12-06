@@ -18,6 +18,16 @@ import {
   maybeAutoRegisterContext,
   shouldFailoverStatus,
 } from './proxy.mjs';
+import {
+  buildAnthropicMessagesUrl,
+  buildAnthropicUpstreamHeaders,
+  createSseEventParser,
+  formatSseEvent,
+  hasAnthropicUsage,
+  maskAnthropicBody,
+  resolveUpstreamProtocol,
+  unmaskAnthropicResponse,
+} from './anthropic-upstream.mjs';
 
 function flattenAnthropicText(content) {
   if (typeof content === 'string') return content;
@@ -272,6 +282,281 @@ function sendAnthropicError(res, status, message, type = 'api_error', extraHeade
   res.end(payload);
 }
 
+function anthropicErrorType(status) {
+  if (status === 401) return 'authentication_error';
+  if (status === 403) return 'permission_error';
+  if (status === 404) return 'not_found_error';
+  if (status === 429) return 'rate_limit_error';
+  if (status === 529) return 'overloaded_error';
+  if (status >= 400 && status < 500) return 'invalid_request_error';
+  return 'api_error';
+}
+
+function usageToLedger(usage) {
+  const input = Number(usage?.input_tokens) || 0;
+  const cacheWrite = Number(usage?.cache_creation_input_tokens) || 0;
+  const cacheRead = Number(usage?.cache_read_input_tokens) || 0;
+  const promptTokens = input + cacheWrite + cacheRead;
+  const completionTokens = Number(usage?.output_tokens) || 0;
+  return { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens, cacheReadTokens: cacheRead };
+}
+
+function estimateAnthropicPrompt(body) {
+  return estimatePromptTokens(anthropicToOpenAiRequest(body, String(body?.model ?? '')));
+}
+
+/**
+ * 单个候选的 Anthropic 原生直通（/v1/messages → 上游 /v1/messages）。
+ * 返回 'done'（已写响应）| 'failover'（切下一个候选）| 'bridge'（自动模式下中转无 /messages，改走 OpenAI 桥接）。
+ */
+async function forwardAnthropicNative({
+  req,
+  res,
+  body,
+  privacy,
+  provider,
+  upstreamModel,
+  isStream,
+  isLast,
+  forced,
+  fallbackUsed,
+  attempt,
+  timeoutMs,
+  settings,
+  startTime,
+  writeLedger,
+  metaHeaders,
+}) {
+  const attemptStart = Date.now();
+  const payload = { ...body, model: upstreamModel };
+  if (isStream) payload.stream = true;
+  else delete payload.stream;
+  const ledgerBase = {
+    providerId: provider.id,
+    providerName: provider.name,
+    upstreamModel,
+    stream: isStream,
+    fallbackUsed,
+    attempts: attempt,
+    protocol: 'anthropic',
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`上游超时 (${timeoutMs}ms)`)), timeoutMs);
+  const onClientClose = () => {
+    if (!res.writableEnded) controller.abort(new Error('客户端提前断开连接'));
+  };
+  req.on('close', onClientClose);
+
+  try {
+    const upstreamRes = await fetch(buildAnthropicMessagesUrl(provider), {
+      method: 'POST',
+      headers: buildAnthropicUpstreamHeaders(provider, isStream, req.headers),
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    if (!upstreamRes.ok) {
+      const errText = await upstreamRes.text().catch(() => '');
+      const status = upstreamRes.status;
+      if (!forced && (status === 404 || status === 405)) return 'bridge';
+      if (!isLast && shouldFailoverStatus(status, settings, errText)) return 'failover';
+      const snippet = extractErrorSnippet(errText, status);
+      writeLedger({ ...ledgerBase, ok: false, status, latencyMs: Date.now() - startTime, error: snippet });
+      let isAnthropicErr = false;
+      try {
+        isAnthropicErr = JSON.parse(errText)?.type === 'error';
+      } catch {
+        isAnthropicErr = false;
+      }
+      if (isAnthropicErr && !res.headersSent) {
+        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', ...metaHeaders });
+        res.end(errText);
+      } else {
+        sendAnthropicError(res, status, snippet, anthropicErrorType(status), metaHeaders);
+      }
+      return 'done';
+    }
+
+    const headers = { ...metaHeaders, 'x-modelhub-protocol-bridge': 'anthropic-native' };
+
+    // ================= 流式：原样透传（需要还原占位符时逐事件改写） =================
+    if (isStream) {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
+        ...headers,
+      });
+
+      const needUnmask = privacy.secretCount > 0;
+      const usage = {};
+      const blockTypes = new Map();
+      const unmaskers = new Map();
+      let ttftMs = null;
+      let completionText = '';
+      let streamError = '';
+      const write = (s) => {
+        if (s && !res.writableEnded) res.write(s);
+      };
+      const mergeUsage = (u) => {
+        if (!u || typeof u !== 'object') return;
+        for (const [k, v] of Object.entries(u)) if (typeof v === 'number') usage[k] = v;
+      };
+
+      const parser = createSseEventParser(({ event, data, raw }) => {
+        const type = data?.type || event;
+        if (type === 'message_start') mergeUsage(data?.message?.usage);
+        else if (type === 'message_delta') mergeUsage(data?.usage);
+        else if (type === 'content_block_start') blockTypes.set(data?.index, data?.content_block?.type);
+        else if (type === 'error') streamError = String(data?.error?.message || raw || 'stream error');
+        else if (type === 'content_block_delta') {
+          const d = data?.delta;
+          const piece = d?.text ?? d?.thinking ?? d?.partial_json ?? '';
+          if (piece) {
+            if (ttftMs === null) ttftMs = Date.now() - attemptStart;
+            completionText += piece;
+          }
+        }
+        if (!needUnmask) return; // 字节已原样写出
+
+        const bt = blockTypes.get(data?.index);
+        const rewritable = bt === 'text' || bt === 'tool_use';
+        if (type === 'content_block_delta' && rewritable && data?.delta) {
+          let um = unmaskers.get(data.index);
+          if (!um) {
+            um = privacy.createStreamUnmasker();
+            unmaskers.set(data.index, um);
+          }
+          if (data.delta.type === 'text_delta') data.delta.text = um.push(data.delta.text);
+          else if (data.delta.type === 'input_json_delta') data.delta.partial_json = um.push(data.delta.partial_json);
+          write(formatSseEvent(event || type, data));
+          return;
+        }
+        if (type === 'content_block_stop') {
+          const um = unmaskers.get(data?.index);
+          const tail = um ? um.flush() : '';
+          if (tail) {
+            const delta = bt === 'tool_use'
+              ? { type: 'input_json_delta', partial_json: tail }
+              : { type: 'text_delta', text: tail };
+            write(formatSseEvent('content_block_delta', { type: 'content_block_delta', index: data.index, delta }));
+          }
+        }
+        write(data ? formatSseEvent(event || type, data) : formatSseEvent(event, raw));
+      });
+
+      try {
+        const reader = upstreamRes.body?.getReader();
+        if (reader) {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength) {
+              if (!needUnmask && !res.writableEnded) res.write(Buffer.from(value));
+              parser.push(value);
+            }
+          }
+        }
+        parser.end();
+        if (!res.writableEnded) res.end();
+
+        let tokens;
+        let usageSource;
+        if (hasAnthropicUsage(usage)) {
+          tokens = usageToLedger(usage);
+          usageSource = 'upstream';
+        } else {
+          const promptTokens = estimateAnthropicPrompt(body);
+          const completionTokens = estimateTokensFromText(completionText);
+          tokens = { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens };
+          usageSource = tokens.totalTokens > 0 ? 'estimated' : 'none';
+        }
+        writeLedger({
+          ...ledgerBase,
+          ok: !streamError,
+          status: streamError ? 502 : 200,
+          ttftMs,
+          latencyMs: Date.now() - startTime,
+          ...tokens,
+          usageSource,
+          maskedCount: privacy.secretCount,
+          ...(streamError ? { error: `上游流内错误: ${streamError}` } : {}),
+        });
+      } catch (streamErr) {
+        if (!res.writableEnded) res.end();
+        writeLedger({
+          ...ledgerBase,
+          ok: false,
+          status: 502,
+          ttftMs,
+          latencyMs: Date.now() - startTime,
+          error: `Anthropic 原生流中断: ${streamErr?.message || String(streamErr)}`,
+        });
+      }
+      return 'done';
+    }
+
+    // ================= 非流式 =================
+    const rawText = await upstreamRes.text();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
+    }
+    let tokens;
+    let usageSource;
+    if (hasAnthropicUsage(parsed?.usage)) {
+      tokens = usageToLedger(parsed.usage);
+      usageSource = 'upstream';
+    } else {
+      const promptTokens = estimateAnthropicPrompt(body);
+      const outText = Array.isArray(parsed?.content)
+        ? parsed.content.map((b) => b?.text || b?.thinking || (b?.input ? JSON.stringify(b.input) : '')).join('')
+        : '';
+      const completionTokens = estimateTokensFromText(outText);
+      tokens = { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens };
+      usageSource = tokens.totalTokens > 0 ? 'estimated' : 'none';
+    }
+    writeLedger({
+      ...ledgerBase,
+      ok: true,
+      status: upstreamRes.status,
+      ttftMs: null,
+      latencyMs: Date.now() - startTime,
+      ...tokens,
+      usageSource,
+      maskedCount: privacy.secretCount,
+    });
+    const outText = parsed && privacy.secretCount > 0
+      ? JSON.stringify(unmaskAnthropicResponse(privacy, parsed))
+      : rawText;
+    res.writeHead(upstreamRes.status, {
+      'content-type': upstreamRes.headers.get('content-type') || 'application/json; charset=utf-8',
+      ...headers,
+    });
+    res.end(outText);
+    return 'done';
+  } catch (err) {
+    const msg = err?.name === 'AbortError'
+      ? (err?.message || `上游请求超时 (${timeoutMs}ms)`)
+      : (err?.cause?.message || err?.message || String(err));
+    if (res.writableEnded || req.destroyed) {
+      writeLedger({ ...ledgerBase, ok: false, status: 499, latencyMs: Date.now() - startTime, error: `网络/连接异常: ${msg}` });
+      return 'done';
+    }
+    if (!isLast && settings?.enableFailover !== false) return 'failover';
+    writeLedger({ ...ledgerBase, ok: false, status: 502, latencyMs: Date.now() - startTime, error: `网络/连接异常: ${msg}` });
+    sendAnthropicError(res, 502, `网络/连接异常: ${msg}`, 'api_error', metaHeaders);
+    return 'done';
+  } finally {
+    clearTimeout(timer);
+    req.off('close', onClientClose);
+  }
+}
+
 function writeAnthropicSse(res, eventName, dataObj) {
   if (res.writableEnded) return;
   res.write(`event: ${eventName}\ndata: ${JSON.stringify(dataObj)}\n\n`);
@@ -377,6 +662,15 @@ export async function handleAnthropicMessages({
   const privacyHeaders = privacy.enabled
     ? { 'x-modelhub-privacy-masked': String(privacy.secretCount) }
     : {};
+  let nativeBody = null;
+  const writeLedger = (fields) => appendLedger(dataDir, {
+    requestId,
+    endpoint: '/v1/messages',
+    source,
+    requestedModel,
+    resolvedVia: route.resolvedVia,
+    ...fields,
+  });
 
   for (let i = 0; i < candidates.length; i += 1) {
     const cand = candidates[i];
@@ -386,6 +680,41 @@ export async function handleAnthropicMessages({
     const fallbackUsed = i > 0;
     const attemptStart = Date.now();
     const timeoutMs = provider.timeoutMs || settings?.defaultTimeoutMs || 90000;
+
+    // Anthropic 旗下模型：原生 Messages 协议直通（保留 thinking 签名 / cache_control / anthropic-beta）
+    const proto = resolveUpstreamProtocol(provider, upstreamModel);
+    if (proto.protocol === 'anthropic') {
+      if (!nativeBody) nativeBody = maskAnthropicBody(privacy, body);
+      const outcome = await forwardAnthropicNative({
+        req,
+        res,
+        body: nativeBody,
+        privacy,
+        provider,
+        upstreamModel,
+        isStream,
+        isLast,
+        forced: proto.forced,
+        fallbackUsed,
+        attempt: i + 1,
+        timeoutMs,
+        settings,
+        startTime,
+        writeLedger,
+        metaHeaders: {
+          ...corsHeaders,
+          ...bindingHeaders,
+          ...privacyHeaders,
+          'x-modelhub-request-id': requestId,
+          'x-modelhub-provider': provider.id,
+          'x-modelhub-model': upstreamModel,
+          'x-modelhub-fallback': String(fallbackUsed),
+        },
+      });
+      if (outcome === 'failover') continue;
+      if (outcome !== 'bridge') return;
+      // 'bridge'：自动模式下中转不支持 /messages，继续走下方 OpenAI 协议桥接
+    }
 
     const upstreamPayload = { ...effectiveOpenAiBody, model: upstreamModel };
     if (
@@ -416,7 +745,7 @@ export async function handleAnthropicMessages({
       if (!upstreamRes.ok) {
         const errText = await upstreamRes.text().catch(() => '');
         const errSnippet = extractErrorSnippet(errText, upstreamRes.status);
-        if (!isLast && shouldFailoverStatus(upstreamRes.status, settings)) {
+        if (!isLast && shouldFailoverStatus(upstreamRes.status, settings, errText)) {
           continue;
         }
         appendLedger(dataDir, {

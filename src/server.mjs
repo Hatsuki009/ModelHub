@@ -26,6 +26,7 @@ import {
 import { buildCatalog, buildOpenAiModelsList, resolveRoute } from './router.mjs';
 import { checkLocalAuth, detectRequestContext, handleChatCompletions, handleEmbeddings } from './proxy.mjs';
 import { handleAnthropicCountTokens, handleAnthropicMessages } from './anthropic.mjs';
+import { listAgyModels, loadAgySessions, upsertSlotRecord } from './agy-upstream.mjs';
 import { previewPrivacyMask } from './privacy.mjs';
 import { probeChatEndpoint, probeProvider } from './probe.mjs';
 import { appendLedger, clearLedger, queryLedger } from './ledger.mjs';
@@ -1049,6 +1050,46 @@ export function createModelHubServer(opts = {}) {
         return sendJson(res, 200, {
           ok: true,
           providers: loadProviders(dataDir).map(publicProvider),
+        }, corsHeaders);
+      }
+
+      // --- Antigravity CLI (agy-local) 后台模型与会话槽位可视化管理 ---
+      if (pathname === '/api/agy/status' && method === 'GET') {
+        const providerId = sanitizeId(urlObj.searchParams.get('providerId') || '');
+        const forceRefresh = urlObj.searchParams.get('refresh') === '1';
+        const prov = providerId
+          ? loadProviders(dataDir).find((p) => p.id === providerId) || null
+          : null;
+        const modelsRes = await listAgyModels(prov, { forceRefresh });
+        const sessions = loadAgySessions(dataDir);
+        return sendJson(res, 200, {
+          ok: true,
+          modelsOk: modelsRes.ok,
+          modelsError: modelsRes.error,
+          models: modelsRes.models,
+          slots: sessions.slots || {},
+        }, corsHeaders);
+      }
+
+      if (pathname === '/api/agy/slot' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const slotKey = String(body?.slot ?? '').trim();
+        if (!slotKey || !slotKey.includes('/')) {
+          return sendJson(res, 400, { ok: false, error: 'slot 格式应为 <providerId>/<model>' }, corsHeaders);
+        }
+        const patch = {};
+        if (body?.agyModel !== undefined) patch.agyModel = String(body.agyModel ?? '').trim();
+        if (body?.cwd !== undefined) patch.cwd = String(body.cwd ?? '').trim();
+        if (body?.conversationId !== undefined) {
+          patch.conversationId = String(body.conversationId ?? '').trim();
+          if (!patch.conversationId) patch.turnCount = 0;
+        }
+        const record = upsertSlotRecord(dataDir, slotKey, patch);
+        const sessions = loadAgySessions(dataDir);
+        return sendJson(res, 200, {
+          ok: true,
+          record,
+          slots: sessions.slots || {},
         }, corsHeaders);
       }
 

@@ -5,6 +5,16 @@ import { appendLedger } from './ledger.mjs';
 import { resolveRoute } from './router.mjs';
 import { loadBindings, resolveEffectiveBinding, upsertSession, upsertWorkspace } from './bindings.mjs';
 import { createPrivacyContext } from './privacy.mjs';
+import {
+  anthropicToOpenAiResponse,
+  buildAnthropicMessagesUrl,
+  buildAnthropicUpstreamHeaders,
+  createAnthropicToOpenAiSseTransformer,
+  openAiToAnthropicRequest,
+  resolveUpstreamProtocol,
+  transformResponseStream,
+} from './anthropic-upstream.mjs';
+import { fetchAgyCliUpstream, isAgyCliProvider } from './agy-upstream.mjs';
 
 export function buildUpstreamUrl(baseUrl, pathSuffix) {
   const cleanBase = String(baseUrl ?? '').trim().replace(/\/+$/, '');
@@ -180,10 +190,21 @@ export function buildUpstreamHeaders(provider, isStream) {
   return headers;
 }
 
-export function shouldFailoverStatus(status, settings) {
+// 某些中转网关会把「接收请求体超时」「渠道余额不足」「上游过载」包装成 HTTP 400/403 返回，
+// 仅靠状态码列表会漏切备链；这里按明确的渠道/传输故障特征放行 Failover，真参数错与上下文超限绝不误切。
+const TRANSIENT_OR_QUOTA_ERR_RE =
+  /request body did not arrive in time|did not arrive in time|(?:request|upstream|gateway|read)\s*timed?\s*out|insufficient[\s_-]*(?:credits?|quota|balance)|out of credits|quota exceeded|余额不足|额度不足|rate[\s_-]*limit|too many requests|overloaded|server is busy|service unavailable|temporarily unavailable|bad gateway|服务器繁忙/i;
+
+export function shouldFailoverStatus(status, settings, errText = '') {
   if (!settings?.enableFailover) return false;
+  const code = Number(status);
   const list = Array.isArray(settings.failoverStatuses) ? settings.failoverStatuses : [408, 429, 500, 502, 503, 504];
-  return list.includes(Number(status));
+  // 402 余额不足、529 Anthropic overloaded_error 一律视为可切换的渠道故障
+  if (list.includes(code) || code === 402 || code === 529) return true;
+  if ((code === 400 || code === 403) && errText && TRANSIENT_OR_QUOTA_ERR_RE.test(String(errText))) {
+    return true;
+  }
+  return false;
 }
 
 export function extractErrorSnippet(rawText, status) {
@@ -197,6 +218,74 @@ export function extractErrorSnippet(rawText, status) {
     // 非 JSON 错误体
   }
   return `HTTP ${status}: ${s.slice(0, 220)}`;
+}
+
+/**
+ * 以 OpenAI Chat Completions 语义请求某个候选上游，返回 fetch Response（或语义等价的合成 Response）。
+ *   - 普通上游：原样 POST `<baseUrl>/chat/completions`。
+ *   - Anthropic 旗下模型：转换为 Messages 协议 POST `/v1/messages`，再把响应（含 SSE）转换回 OpenAI 格式，
+ *     调用方（Failover / 脱敏还原 / 记账）无需感知协议差异。
+ *   - 自动判定模式下若中转不支持 `/messages`（404/405），对同一候选回退 OpenAI 协议。
+ */
+export async function fetchUpstreamChat(provider, payload, { isStream = false, signal, dataDir = '' } = {}) {
+  if (isAgyCliProvider(provider)) {
+    return fetchAgyCliUpstream(provider, payload, { isStream, signal, dataDir });
+  }
+
+  const viaOpenAi = () => fetch(buildUpstreamUrl(provider.baseUrl, '/chat/completions'), {
+    method: 'POST',
+    headers: buildUpstreamHeaders(provider, isStream),
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  const proto = resolveUpstreamProtocol(provider, payload?.model);
+  if (proto.protocol !== 'anthropic') return viaOpenAi();
+
+  const anthropicBody = openAiToAnthropicRequest(payload, payload?.model, {
+    defaultMaxTokens: provider.maxTokens,
+  });
+  const upstreamRes = await fetch(buildAnthropicMessagesUrl(provider), {
+    method: 'POST',
+    headers: buildAnthropicUpstreamHeaders(provider, isStream),
+    body: JSON.stringify(anthropicBody),
+    signal,
+  });
+
+  if (!upstreamRes.ok) {
+    if (!proto.forced && (upstreamRes.status === 404 || upstreamRes.status === 405)) {
+      await upstreamRes.text().catch(() => '');
+      return viaOpenAi();
+    }
+    return upstreamRes; // Anthropic 错误体 {type:'error',error:{message}} 可被 extractErrorSnippet 正常解析
+  }
+
+  const bridgeHeaders = { 'x-modelhub-protocol-bridge': 'openai-to-anthropic' };
+  if (isStream && upstreamRes.body) {
+    const transformer = createAnthropicToOpenAiSseTransformer({
+      model: payload?.model || '',
+      includeUsage: Boolean(payload?.stream_options?.include_usage),
+    });
+    return new Response(transformResponseStream(upstreamRes.body, transformer), {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream; charset=utf-8', ...bridgeHeaders },
+    });
+  }
+
+  const rawText = await upstreamRes.text();
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return new Response(rawText, {
+      status: upstreamRes.status,
+      headers: { 'content-type': upstreamRes.headers.get('content-type') || 'text/plain; charset=utf-8' },
+    });
+  }
+  return new Response(JSON.stringify(anthropicToOpenAiResponse(parsed, payload?.model)), {
+    status: 200,
+    headers: { 'content-type': 'application/json; charset=utf-8', ...bridgeHeaders },
+  });
 }
 
 function sendOpenAiError(res, status, message, type = 'modelhub_error', extraHeaders = {}) {
@@ -318,13 +407,12 @@ export async function handleChatCompletions({
     req.on('close', onClientClose);
 
     try {
-      const upstreamUrl = buildUpstreamUrl(provider.baseUrl, '/chat/completions');
-      const upstreamRes = await fetch(upstreamUrl, {
-        method: 'POST',
-        headers: buildUpstreamHeaders(provider, isStream),
-        body: JSON.stringify(upstreamPayload),
+      const upstreamRes = await fetchUpstreamChat(provider, upstreamPayload, {
+        isStream,
         signal: controller.signal,
+        dataDir,
       });
+      const bridgeHeader = upstreamRes.headers.get('x-modelhub-protocol-bridge');
 
       if (!upstreamRes.ok) {
         const errText = await upstreamRes.text().catch(() => '');
@@ -337,7 +425,7 @@ export async function handleChatCompletions({
           provider,
           upstreamModel,
         };
-        if (!isLast && shouldFailoverStatus(upstreamRes.status, settings)) {
+        if (!isLast && shouldFailoverStatus(upstreamRes.status, settings, errText)) {
           continue;
         }
         // 不切换或已是最后一个候选，直接返回上游原始错误
@@ -379,6 +467,7 @@ export async function handleChatCompletions({
         'x-modelhub-provider': provider.id,
         'x-modelhub-model': upstreamModel,
         'x-modelhub-fallback': String(fallbackUsed),
+        ...(bridgeHeader ? { 'x-modelhub-protocol-bridge': bridgeHeader } : {}),
       };
 
       if (isStream) {
@@ -761,7 +850,7 @@ export async function handleEmbeddings({
       const rawText = await upstreamRes.text().catch(() => '');
       if (!upstreamRes.ok) {
         const snippet = extractErrorSnippet(rawText, upstreamRes.status);
-        if (!isLast && shouldFailoverStatus(upstreamRes.status, settings)) {
+        if (!isLast && shouldFailoverStatus(upstreamRes.status, settings, rawText)) {
           continue;
         }
         appendLedger(dataDir, {

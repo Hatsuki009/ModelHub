@@ -356,3 +356,35 @@ test('安全退出与在途请求检测：有活跃模型请求时返回 409 拒
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('智能假 400/402 Failover：上游请求体超时与渠道余额不足自动切备链，真参数错不误切', async () => {
+  const { shouldFailoverStatus } = await import('../src/proxy.mjs');
+  const settings = { enableFailover: true, failoverStatuses: [408, 429, 500, 502, 503, 504] };
+
+  assert.equal(
+    shouldFailoverStatus(400, settings, '{"error":{"message":"The request body did not arrive in time."}}'),
+    true,
+    '上游把接收请求体超时包装成 400 时应触发 Failover',
+  );
+  assert.equal(
+    shouldFailoverStatus(400, settings, 'You have insufficient credits to make this request.'),
+    true,
+    '上游渠道余额不足返 400 时应触发 Failover',
+  );
+  assert.equal(shouldFailoverStatus(402, settings, ''), true, 'HTTP 402 欠费应触发 Failover');
+  assert.equal(
+    shouldFailoverStatus(400, settings, '{"error":{"message":"maximum context length exceeded"}}'),
+    false,
+    '真上下文超限 400 不应盲目切换',
+  );
+  assert.equal(
+    shouldFailoverStatus(400, settings, '{"error":{"message":"invalid parameter temperature"}}'),
+    false,
+    '真参数错误 400 不应盲目切换',
+  );
+  assert.equal(
+    shouldFailoverStatus(400, { enableFailover: false }, 'The request body did not arrive in time.'),
+    false,
+    '关闭 enableFailover 时一律不切',
+  );
+});

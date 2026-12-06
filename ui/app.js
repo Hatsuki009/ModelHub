@@ -371,7 +371,190 @@ function openProviderModal(id = null) {
   $('#pf-probe-output').classList.add('hidden');
   $('#pf-probe-output').textContent = '';
 
+  syncAgyPanelVisibility(existing);
   $('#provider-modal').classList.remove('hidden');
+}
+
+function isAgyDraftProvider(existing = null) {
+  const baseUrl = ($('#pf-baseUrl')?.value || existing?.baseUrl || '').trim().toLowerCase();
+  const proto = String(existing?.protocol || '').trim().toLowerCase();
+  return baseUrl.startsWith('agy://') || proto === 'agy-cli' || proto === 'agy';
+}
+
+let agyPanelState = { models: [], slots: {}, providerId: '' };
+
+function syncAgyPanelVisibility(existing = null) {
+  const panel = $('#pf-agy-panel');
+  if (!panel) return;
+  const show = isAgyDraftProvider(existing);
+  panel.classList.toggle('hidden', !show);
+  if (!show) return;
+
+  const eh = safeParseExtraHeaders();
+  $('#pf-agy-cwd').value = eh['x-agy-cwd'] || '';
+  $('#pf-agy-mode').value = eh['x-agy-mode'] || '';
+  const skipVal = String(eh['x-agy-skip-permissions'] || '').trim().toLowerCase();
+  $('#pf-agy-skipPermissions').checked = skipVal === '1' || skipVal === 'true';
+  loadAgyPanelData(existing?.id || $('#pf-id').value.trim(), false, eh['x-agy-model'] || '');
+}
+
+function safeParseExtraHeaders() {
+  try {
+    const raw = ($('#pf-extraHeaders')?.value || '').trim();
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function applyAgyFieldsToExtraHeaders() {
+  if (!isAgyDraftProvider()) return;
+  const eh = safeParseExtraHeaders();
+  const m = ($('#pf-agy-model')?.value || '').trim();
+  const mode = ($('#pf-agy-mode')?.value || '').trim();
+  const cwd = ($('#pf-agy-cwd')?.value || '').trim();
+  const skip = Boolean($('#pf-agy-skipPermissions')?.checked);
+  if (m) eh['x-agy-model'] = m;
+  else delete eh['x-agy-model'];
+  if (mode) eh['x-agy-mode'] = mode;
+  else delete eh['x-agy-mode'];
+  if (cwd) eh['x-agy-cwd'] = cwd;
+  else delete eh['x-agy-cwd'];
+  if (skip) eh['x-agy-skip-permissions'] = 'true';
+  else delete eh['x-agy-skip-permissions'];
+  $('#pf-extraHeaders').value = Object.keys(eh).length ? JSON.stringify(eh) : '{}';
+}
+
+function buildAgyModelOptionsHtml(models, selectedValue, emptyLabel) {
+  const opts = [`<option value="">${escapeHtml(emptyLabel)}</option>`];
+  const seen = new Set();
+  for (const m of models || []) {
+    seen.add(m.id);
+    const sel = m.id === selectedValue ? ' selected' : '';
+    const text = m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id;
+    opts.push(`<option value="${escapeHtml(m.id)}"${sel}>${escapeHtml(text)}</option>`);
+  }
+  if (selectedValue && !seen.has(selectedValue)) {
+    opts.push(`<option value="${escapeHtml(selectedValue)}" selected>${escapeHtml(selectedValue)}（自定义）</option>`);
+  }
+  return opts.join('');
+}
+
+async function loadAgyPanelData(providerId, forceRefresh = false, selectedHeaderModel = null) {
+  const hint = $('#pf-agy-hint');
+  const slotsEl = $('#pf-agy-slots');
+  if (hint) hint.textContent = '正在加载本机 agy 可用模型与会话槽位...';
+  try {
+    const q = new URLSearchParams();
+    if (providerId) q.set('providerId', providerId);
+    if (forceRefresh) q.set('refresh', '1');
+    const res = await api(`/api/agy/status?${q.toString()}`);
+    agyPanelState = {
+      models: Array.isArray(res.models) ? res.models : [],
+      slots: res.slots && typeof res.slots === 'object' ? res.slots : {},
+      providerId: providerId || $('#pf-id').value.trim() || 'agy-local',
+    };
+    const curHeaderModel = selectedHeaderModel !== null
+      ? selectedHeaderModel
+      : (safeParseExtraHeaders()['x-agy-model'] || '');
+    $('#pf-agy-model').innerHTML = buildAgyModelOptionsHtml(
+      agyPanelState.models,
+      curHeaderModel,
+      '跟随 agy CLI 全局默认',
+    );
+    if (hint) {
+      hint.textContent = res.modelsOk
+        ? `已检测到 ${agyPanelState.models.length} 个本机 agy 模型；槽位切换实时生效`
+        : `模型拉取失败：${res.modelsError || '请确认本机已安装 agy CLI'}`;
+    }
+    renderAgySlots();
+  } catch (err) {
+    if (hint) hint.textContent = `加载失败：${err.message}`;
+    if (slotsEl) slotsEl.innerHTML = '';
+  }
+}
+
+function renderAgySlots() {
+  const slotsEl = $('#pf-agy-slots');
+  if (!slotsEl) return;
+  const provId = ($('#pf-id')?.value || agyPanelState.providerId || 'agy-local').trim();
+  const modelNames = ($('#pf-models')?.value || '')
+    .split(/[\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const slotKeys = [...new Set([
+    ...modelNames.map((m) => `${provId}/${m}`),
+    ...Object.keys(agyPanelState.slots || {}).filter((k) => k.startsWith(`${provId}/`)),
+  ])];
+
+  if (!slotKeys.length) {
+    slotsEl.innerHTML = '<div class="muted">请先在上方「可用模型列表」填写至少一个槽位名（如 c-maomao）。</div>';
+    return;
+  }
+
+  slotsEl.innerHTML = slotKeys.map((slotKey) => {
+    const rec = agyPanelState.slots?.[slotKey] || {};
+    const shortName = slotKey.slice(provId.length + 1) || slotKey;
+    const cidText = rec.conversationId
+      ? `会话 ${rec.conversationId.slice(0, 8)}… · ${rec.turnCount || 0} 轮`
+      : '尚未创建会话';
+    const selHtml = buildAgyModelOptionsHtml(
+      agyPanelState.models,
+      rec.agyModel || '',
+      '跟随供应商默认 / CLI 默认',
+    );
+    return `
+      <div class="agy-slot-row" data-slot="${escapeHtml(slotKey)}">
+        <div class="agy-slot-meta">
+          <span class="agy-slot-name mono-inline">${escapeHtml(shortName)}</span>
+          <span class="agy-slot-sub" title="${escapeHtml(rec.conversationId || '')}">${escapeHtml(cidText)}</span>
+        </div>
+        <select class="input agy-slot-model-select" data-slot="${escapeHtml(slotKey)}">${selHtml}</select>
+        <button class="btn btn-secondary btn-sm agy-slot-reset-btn" type="button" data-slot="${escapeHtml(slotKey)}" ${rec.conversationId ? '' : 'disabled'}>重置会话</button>
+      </div>
+    `;
+  }).join('');
+
+  slotsEl.querySelectorAll('.agy-slot-model-select').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const slot = sel.dataset.slot;
+      const agyModel = sel.value;
+      sel.disabled = true;
+      try {
+        const res = await api('/api/agy/slot', {
+          method: 'POST',
+          body: { slot, agyModel },
+        });
+        agyPanelState.slots = res.slots || agyPanelState.slots;
+        toast(agyModel ? `槽位 ${slot} 后台模型已切为 ${agyModel}` : `槽位 ${slot} 已恢复跟随默认模型`, 'ok');
+      } catch (err) {
+        toast(`切换失败：${err.message}`, 'err');
+      } finally {
+        sel.disabled = false;
+      }
+    });
+  });
+
+  slotsEl.querySelectorAll('.agy-slot-reset-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const slot = btn.dataset.slot;
+      btn.disabled = true;
+      try {
+        const res = await api('/api/agy/slot', {
+          method: 'POST',
+          body: { slot, conversationId: '' },
+        });
+        agyPanelState.slots = res.slots || agyPanelState.slots;
+        toast(`已重置槽位 ${slot} 会话，下条消息将开启新会话`, 'ok');
+        renderAgySlots();
+      } catch (err) {
+        toast(`重置失败：${err.message}`, 'err');
+        btn.disabled = false;
+      }
+    });
+  });
 }
 
 function closeProviderModal() {
@@ -2046,9 +2229,22 @@ function bindEvents() {
     }
   });
 
+  $('#pf-baseUrl').addEventListener('change', () => syncAgyPanelVisibility());
+  $('#pf-models').addEventListener('input', () => {
+    if (isAgyDraftProvider()) renderAgySlots();
+  });
+  $('#pf-agy-model').addEventListener('change', () => applyAgyFieldsToExtraHeaders());
+  $('#pf-agy-mode').addEventListener('change', () => applyAgyFieldsToExtraHeaders());
+  $('#pf-agy-cwd').addEventListener('input', () => applyAgyFieldsToExtraHeaders());
+  $('#pf-agy-skipPermissions').addEventListener('change', () => applyAgyFieldsToExtraHeaders());
+  $('#pf-agy-refresh-btn').addEventListener('click', () => {
+    loadAgyPanelData(state.editingProviderId || $('#pf-id').value.trim(), true);
+  });
+
   $('#provider-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
+      applyAgyFieldsToExtraHeaders();
       let extraHeaders = {};
       const ehRaw = $('#pf-extraHeaders').value.trim();
       if (ehRaw) extraHeaders = JSON.parse(ehRaw);
@@ -2063,6 +2259,9 @@ function bindEvents() {
         enabled: $('#pf-enabled').checked,
         includeUsageOnStream: $('#pf-includeUsage').checked,
       };
+      if (isAgyDraftProvider()) {
+        payload.protocol = 'agy-cli';
+      }
       if ($('#pf-clearKey').checked) {
         payload.clearApiKey = true;
       } else if ($('#pf-apiKey').value.trim()) {

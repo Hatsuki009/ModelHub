@@ -422,8 +422,8 @@
         </div>
 
         <label class="field">
-          <span>Base URL <small class="muted">（含 /v1 或 /v4，不含 /chat/completions）</small></span>
-          <input type="url" class="input" id="pf-baseUrl" required placeholder="https://api.deepseek.com/v1" />
+          <span>Base URL <small class="muted">（含 /v1 或 /v4，不含 /chat/completions；agy CLI 用 agy://local）</small></span>
+          <input type="text" class="input" id="pf-baseUrl" required placeholder="https://api.deepseek.com/v1" />
         </label>
 
         <label class="field">
@@ -450,6 +450,45 @@
             <span>备注</span>
             <input type="text" class="input" id="pf-note" placeholder="如：主力账号 / 备用中转" />
           </label>
+        </div>
+
+        <div id="pf-agy-panel" class="agy-panel hidden">
+          <div class="agy-panel-head">
+            <div>
+              <strong>Antigravity CLI 后台模型与会话槽位</strong>
+              <small class="muted" id="pf-agy-hint">选完即生效，无需重启</small>
+            </div>
+            <button class="btn btn-secondary btn-sm" id="pf-agy-refresh-btn" type="button">↻ 刷新 agy 模型</button>
+          </div>
+          <div class="form-row-2">
+            <label class="field">
+              <span>供应商默认后台模型 <small class="muted">（x-agy-model）</small></span>
+              <select class="input" id="pf-agy-model">
+                <option value="">跟随 agy CLI 全局默认</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>执行权限模式 <small class="muted">（x-agy-mode）</small></span>
+              <select class="input" id="pf-agy-mode">
+                <option value="">默认（需授权，命令会被拦截）</option>
+                <option value="accept-edits">accept-edits（自动放行文件编辑）</option>
+                <option value="auto">auto（自动审批工具与命令）</option>
+                <option value="plan">plan（只读规划模式）</option>
+              </select>
+            </label>
+          </div>
+          <label class="field">
+            <span>默认工作目录 <small class="muted">（x-agy-cwd）</small></span>
+            <input type="text" class="input mono-input" id="pf-agy-cwd" placeholder="/path/to/workspace" />
+          </label>
+          <label class="check-inline" style="color: var(--warn);">
+            <input type="checkbox" id="pf-agy-skipPermissions" />
+            <span>无头模式自动跳过权限审批（<code>x-agy-skip-permissions</code>，放行终端命令，仅限本机自用）</span>
+          </label>
+          <div class="field">
+            <span>各会话槽位独立模型与会话控制 <small class="muted">（优先级高于供应商默认；切换立即落盘生效）</small></span>
+            <div id="pf-agy-slots" class="agy-slots-list"></div>
+          </div>
         </div>
 
         <label class="field">

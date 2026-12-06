@@ -200,8 +200,8 @@ export function upsertProvider(dataDir, input) {
   const id = sanitizeId(input?.id || input?.name);
   if (!id) throw new Error('供应商 ID 不能为空（仅支持字母、数字、点、下划线、短横线）');
   const baseUrl = normalizeBaseUrl(input?.baseUrl);
-  if (!baseUrl || !/^https?:\/\/.+/i.test(baseUrl)) {
-    throw new Error('Base URL 必须以 http:// 或 https:// 开头');
+  if (!baseUrl || !/^(https?|agy):\/\/.+/i.test(baseUrl)) {
+    throw new Error('Base URL 必须以 http://、https:// 或 agy:// 开头');
   }
 
   const list = loadProviders(dataDir);
