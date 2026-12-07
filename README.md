@@ -29,7 +29,7 @@
 6. **客户端 → 工作区 → 会话 三级默认模型管理**
    - 继承优先级：**会话单独指定 ＞ 工作区默认 ＞ 客户端默认 ＞ 沿用请求原模型**。
    - 会话默认按所属工作区运行，改动工作区默认模型后自动批量跟随；单个会话也可随时覆盖或一键恢复默认。
-   - 支持一键**只读**发现本机 DSH（`~/.dsh/sessions`）与 fishmem Studio 会话（Node `>= 22.15` 原生 zstd 还原真实工作区路径、标题与当前使用模型，**绝不改动任何 DSH 会话原文件**）。
+   - 支持一键**只读**发现本机 DSH（`~/.dsh/sessions`）与 [MemoryCore](https://github.com/Hatsuki009/memory-core)（原 `fishmem`）Studio 会话（Node `>= 22.15` 原生 zstd 还原真实工作区路径、标题与当前使用模型，**绝不改动任何 DSH 会话原文件**）。
    - 支持一键将 ModelHub 全部逻辑别名与已启用供应商模型同步注册到 DSH 的 `modelhub` 统一网关提供商（写前自动备份 `cordis.patch.yml`），实现所有请求一致经由 ModelHub 转发与记账。
    - 支持 `GET /api/bindings/resolve?client=&workspace=&session=&register=1` 返回毫秒级修订号 `bindingRevision`，供外部桥接/Agent（如 `qq-bridge`）在发消息前通过官方接口毫秒级热同步模型，并内置可选的 `qq-bridge` 模型线路一键托管/还原与活跃会话对照面板。
 7. **实测用量、耗时与来源账本**
@@ -119,7 +119,19 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:3738 ANTHROPIC_AUTH_TOKEN=mh-claude-code cla
 - **API Key**：`mh-cursor`（用于账本自动归类来源；如开启了严格本地令牌校验，则填入管理台生成的本地令牌）
 - **Custom Models**：`chat-fast`、`chat-pro` 或任意 `providerId/model`
 
-### DSH / fishmem Studio / 脚本
+### 搭配 MemoryCore（本地长期记忆核）使用
+
+ModelHub 可作为 **[MemoryCore](https://github.com/Hatsuki009/memory-core)**（npm 包 [`memory-core`](https://www.npmjs.com/package/memory-core)）的统一上游网关，形成「`客户端 → MemoryCore (3739) → ModelHub (3738) → 各家模型`」的零侵入组合：
+
+```bash
+# 免安装一键启动 MemoryCore（或全局安装：npm install -g memory-core）
+npx memory-core
+
+# 或为 Claude Code / Cursor 一键接入 MemoryCore MCP
+npx memory-core connect claude --write
+```
+
+### DSH / MemoryCore Studio / 脚本
 ```bash
 export OPENAI_BASE_URL="http://127.0.0.1:3738/v1"
 export OPENAI_API_KEY="mh-script"
