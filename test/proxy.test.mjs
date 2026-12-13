@@ -28,6 +28,16 @@ function startMockUpstream(handler) {
   });
 }
 
+function getUnusedPort() {
+  return new Promise((resolvePromise) => {
+    const srv = createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolvePromise(port));
+    });
+  });
+}
+
 test('安全限制：默认禁止绑定非本机地址', () => {
   assert.throws(() => createModelHubServer({ host: '0.0.0.0', port: 0 }), /仅允许绑定本机|只允许绑定本机/);
 });
@@ -387,4 +397,158 @@ test('智能假 400/402 Failover：上游请求体超时与渠道余额不足自
     false,
     '关闭 enableFailover 时一律不切',
   );
+});
+
+test('上游 ECONNREFUSED 快速失败：5 秒内返回 502，不等待完整 timeout', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'modelhub-fastfail-'));
+  const deadPort = await getUnusedPort();
+  saveProviders(dir, [
+    {
+      id: 'dead-p',
+      name: '离线本地模型',
+      baseUrl: `http://127.0.0.1:${deadPort}/v1`,
+      enabled: true,
+      timeoutMs: 120000,
+      models: ['dead-m'],
+    },
+  ]);
+
+  const hub = createModelHubServer({ host: '127.0.0.1', port: 0, dataDir: dir });
+  const info = await hub.start();
+
+  try {
+    const started = Date.now();
+    const res = await fetch(`${info.gatewayUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'dead-m',
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+    });
+    const elapsed = Date.now() - started;
+    const body = await res.json();
+
+    assert.equal(res.status, 502);
+    assert.equal(body.error.type, 'upstream_error');
+    assert.ok(elapsed < 5000, `ECONNREFUSED 应快速返回，实际 ${elapsed}ms`);
+    const ledger = queryLedger(dir, { range: 'all', limit: 5 });
+    assert.equal(ledger.recent[0].status, 502);
+    assert.match(ledger.recent[0].error, /ECONNREFUSED|连接被拒绝/);
+  } finally {
+    await hub.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('provider maxConcurrency=1：并发请求串行执行，两个请求均成功', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'modelhub-concurrency-'));
+  let active = 0;
+  let maxInFlight = 0;
+  const slow = await startMockUpstream(async (_req, res, body) => {
+    active += 1;
+    maxInFlight = Math.max(maxInFlight, active);
+    try {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 120));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'chatcmpl-slow',
+        object: 'chat.completion',
+        model: body.model,
+        choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 },
+      }));
+    } finally {
+      active -= 1;
+    }
+  });
+
+  saveProviders(dir, [
+    {
+      id: 'serial-p',
+      name: '串行上游',
+      baseUrl: slow.url,
+      enabled: true,
+      timeoutMs: 5000,
+      maxConcurrency: 1,
+      models: ['slow-m'],
+    },
+  ]);
+  const hub = createModelHubServer({ host: '127.0.0.1', port: 0, dataDir: dir });
+  const info = await hub.start();
+
+  try {
+    const send = async () => {
+      const started = Date.now();
+      const res = await fetch(`${info.gatewayUrl}/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'slow-m', messages: [{ role: 'user', content: 'hi' }] }),
+      });
+      await res.text();
+      return { status: res.status, elapsedMs: Date.now() - started };
+    };
+    const [r1, r2] = await Promise.all([send(), send()]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(maxInFlight, 1);
+  } finally {
+    await hub.stop();
+    await slow.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('provider maxConcurrency=1：上游连接断开后释放槽位，后续请求仍成功', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'modelhub-concurrency-release-'));
+  let calls = 0;
+  const flaky = await startMockUpstream(async (_req, res, body) => {
+    calls += 1;
+    if (calls === 1) {
+      res.destroy();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'chatcmpl-after-error',
+      object: 'chat.completion',
+      model: body.model,
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 },
+    }));
+  });
+
+  saveProviders(dir, [
+    {
+      id: 'flaky-p',
+      name: '断开一次的上游',
+      baseUrl: flaky.url,
+      enabled: true,
+      timeoutMs: 5000,
+      maxConcurrency: 1,
+      models: ['flaky-m'],
+    },
+  ]);
+  const hub = createModelHubServer({ host: '127.0.0.1', port: 0, dataDir: dir });
+  const info = await hub.start();
+
+  try {
+    const send = () => fetch(`${info.gatewayUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'flaky-m', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    const first = await send();
+    await first.text();
+    assert.equal(first.status, 502);
+
+    const second = await send();
+    const secondBody = await second.json();
+    assert.equal(second.status, 200);
+    assert.equal(secondBody.choices[0].message.content, 'ok');
+  } finally {
+    await hub.stop();
+    await flaky.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

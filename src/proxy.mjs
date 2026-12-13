@@ -1,6 +1,7 @@
 // modelhub/src/proxy.mjs —— OpenAI 兼容转发引擎（非流式 / SSE 流式 / Embeddings / 主备 Failover / 实测用量记账）
 
 import { randomUUID } from 'node:crypto';
+import { createConnection } from 'node:net';
 import { appendLedger } from './ledger.mjs';
 import { resolveRoute } from './router.mjs';
 import { loadBindings, resolveEffectiveBinding, upsertSession, upsertWorkspace } from './bindings.mjs';
@@ -20,6 +21,106 @@ export function buildUpstreamUrl(baseUrl, pathSuffix) {
   const cleanBase = String(baseUrl ?? '').trim().replace(/\/+$/, '');
   const cleanPath = String(pathSuffix ?? '').startsWith('/') ? pathSuffix : `/${pathSuffix}`;
   return `${cleanBase}${cleanPath}`;
+}
+
+/**
+ * 本地回环上游快速预检：连接被拒时立即抛错，避免 fetch 挂到完整 timeoutMs。
+ * @param {string} baseUrl
+ * @param {number} [timeoutMs]
+ */
+async function preflightLoopbackUpstream(baseUrl, timeoutMs = 1500) {
+  let target;
+  try {
+    target = new URL(String(baseUrl || ''));
+  } catch {
+    return;
+  }
+  const host = target.hostname.replace(/^\[|\]$/g, '');
+  if (!['127.0.0.1', 'localhost', '::1'].includes(host)) return;
+  const port = Number(target.port || (target.protocol === 'https:' ? 443 : 80));
+  if (!Number.isInteger(port) || port <= 0) return;
+  await new Promise((resolvePromise, rejectPromise) => {
+    const socket = createConnection({ host, port });
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      if (err) rejectPromise(err);
+      else resolvePromise(undefined);
+    };
+    socket.setTimeout(timeoutMs, () => {
+      const err = new Error(`上游连接超时 (${timeoutMs}ms): ${host}:${port}`);
+      err.code = 'ETIMEDOUT';
+      finish(err);
+    });
+    socket.once('connect', () => finish());
+    socket.once('error', (cause) => {
+      const err = new Error(`上游连接被拒绝 (${cause?.code || cause?.message || 'ECONNREFUSED'}): ${host}:${port}`);
+      err.code = cause?.code || 'ECONNREFUSED';
+      err.cause = cause;
+      finish(err);
+    });
+  });
+}
+
+/** @type {Map<string, { active: number, queue: Array<() => void> }>} */
+const providerSlotStates = new Map();
+
+/**
+ * 按 provider 获取轻量并发槽位；未配置 maxConcurrency 时直接放行。
+ * @param {Record<string, any>} provider
+ * @param {AbortSignal | undefined} signal
+ * @returns {Promise<() => void>}
+ */
+function acquireProviderSlot(provider, signal) {
+  const max = Number(provider?.maxConcurrency);
+  if (!Number.isInteger(max) || max < 1) return Promise.resolve(() => {});
+  const key = String(provider.id || provider.baseUrl || 'provider');
+  let state = providerSlotStates.get(key);
+  if (!state) {
+    state = { active: 0, queue: [] };
+    providerSlotStates.set(key, state);
+  }
+
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      state.active = Math.max(0, state.active - 1);
+      const next = state.queue.shift();
+      if (next) next();
+      if (state.active === 0 && state.queue.length === 0) providerSlotStates.delete(key);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      const idx = state.queue.indexOf(run);
+      if (idx >= 0) state.queue.splice(idx, 1);
+      const err = new Error('客户端提前断开连接');
+      err.name = 'AbortError';
+      rejectPromise(err);
+    };
+    const run = () => {
+      if (settled) return;
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      if (state.active < max) {
+        settled = true;
+        state.active += 1;
+        signal?.removeEventListener('abort', onAbort);
+        resolvePromise(release);
+        return;
+      }
+      if (!state.queue.includes(run)) state.queue.push(run);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    run();
+  });
 }
 
 export function extractBearerToken(req) {
@@ -232,6 +333,8 @@ export async function fetchUpstreamChat(provider, payload, { isStream = false, s
     return fetchAgyCliUpstream(provider, payload, { isStream, signal, dataDir });
   }
 
+  await preflightLoopbackUpstream(provider.baseUrl);
+
   const viaOpenAi = () => fetch(buildUpstreamUrl(provider.baseUrl, '/chat/completions'), {
     method: 'POST',
     headers: buildUpstreamHeaders(provider, isStream),
@@ -406,7 +509,9 @@ export async function handleChatCompletions({
     };
     req.on('close', onClientClose);
 
+    let releaseSlot = () => {};
     try {
+      releaseSlot = await acquireProviderSlot(provider, controller.signal);
       const upstreamRes = await fetchUpstreamChat(provider, upstreamPayload, {
         isStream,
         signal: controller.signal,
@@ -734,7 +839,7 @@ export async function handleChatCompletions({
         upstreamModel,
       };
       // 如果客户端已断开，不再尝试备选节点
-      if (res.writableEnded || req.destroyed) {
+      if (res.writableEnded || res.destroyed) {
         appendLedger(dataDir, {
           requestId,
           endpoint: '/v1/chat/completions',
@@ -782,6 +887,7 @@ export async function handleChatCompletions({
         'x-modelhub-fallback': String(fallbackUsed),
       });
     } finally {
+      releaseSlot();
       clearTimeout(timer);
       req.off('close', onClientClose);
     }

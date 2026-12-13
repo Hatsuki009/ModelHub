@@ -169,6 +169,9 @@ export function normalizeProviderRecord(p) {
     timeoutMs: Number.isFinite(Number(p?.timeoutMs)) && Number(p.timeoutMs) > 0
       ? Math.round(Number(p.timeoutMs))
       : DEFAULT_SETTINGS.defaultTimeoutMs,
+    maxConcurrency: Number.isFinite(Number(p?.maxConcurrency)) && Number(p.maxConcurrency) > 0
+      ? Math.min(64, Math.round(Number(p.maxConcurrency)))
+      : null,
     extraHeaders: normalizeExtraHeaders(p?.extraHeaders),
     models: normalizeModels(p?.models),
     note: String(p?.note ?? '').trim(),
@@ -187,6 +190,7 @@ export function publicProvider(p) {
     protocol: rec.protocol,
     includeUsageOnStream: rec.includeUsageOnStream,
     timeoutMs: rec.timeoutMs,
+    maxConcurrency: rec.maxConcurrency,
     extraHeaders: rec.extraHeaders,
     models: rec.models,
     note: rec.note,
