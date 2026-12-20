@@ -16,6 +16,7 @@ import {
   transformResponseStream,
 } from './anthropic-upstream.mjs';
 import { fetchAgyCliUpstream, isAgyCliProvider } from './agy-upstream.mjs';
+import { governChatRequest, isGovernorEnabled } from './governor-bridge.mjs';
 
 export function buildUpstreamUrl(baseUrl, pathSuffix) {
   const cleanBase = String(baseUrl ?? '').trim().replace(/\/+$/, '');
@@ -426,6 +427,9 @@ export async function handleChatCompletions({
   const startTime = Date.now();
   const isStream = Boolean(body?.stream);
   const rawRequestedModel = String(body?.model ?? '').trim();
+  const governor = isGovernorEnabled(req) ? await governChatRequest(body) : null;
+  const baseBody = governor?.body ?? body;
+  const governorHeaders = governor?.headers ?? {};
 
   // 应用三级绑定（会话 → 工作区 → 客户端）
   const ctx = requestContext || { clientId: source, workspaceKey: '', sessionKey: '', bypassBinding: false };
@@ -463,6 +467,7 @@ export async function handleChatCompletions({
     return sendOpenAiError(res, 404, route.error, 'invalid_request_error', {
       ...corsHeaders,
       ...bindingHeaders,
+      ...governorHeaders,
       'x-modelhub-request-id': requestId,
     });
   }
@@ -476,7 +481,7 @@ export async function handleChatCompletions({
     settings?.privacyMask,
     req.headers?.['x-modelhub-privacy-mask'],
   );
-  const effectiveBody = privacy.enabled ? privacy.maskOpenAiBody(body) : body;
+  const effectiveBody = privacy.enabled ? privacy.maskOpenAiBody(baseBody) : baseBody;
   const privacyHeaders = privacy.enabled
     ? { 'x-modelhub-privacy-masked': String(privacy.secretCount) }
     : {};
@@ -554,6 +559,7 @@ export async function handleChatCompletions({
         res.writeHead(upstreamRes.status, {
           'content-type': lastFailure.contentType,
           ...corsHeaders,
+          ...governorHeaders,
           'x-modelhub-request-id': requestId,
           'x-modelhub-provider': provider.id,
           'x-modelhub-model': upstreamModel,
@@ -568,6 +574,7 @@ export async function handleChatCompletions({
         ...corsHeaders,
         ...bindingHeaders,
         ...privacyHeaders,
+        ...governorHeaders,
         'x-modelhub-request-id': requestId,
         'x-modelhub-provider': provider.id,
         'x-modelhub-model': upstreamModel,
@@ -881,6 +888,7 @@ export async function handleChatCompletions({
       });
       return sendOpenAiError(res, 502, lastFailure.snippet, 'upstream_error', {
         ...corsHeaders,
+        ...governorHeaders,
         'x-modelhub-request-id': requestId,
         'x-modelhub-provider': provider.id,
         'x-modelhub-model': upstreamModel,
