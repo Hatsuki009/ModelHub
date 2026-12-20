@@ -54,6 +54,7 @@ async function main() {
         MODELHUB_PORT: String(port),
         MODELHUB_DATA_DIR: dataDir,
         MODELHUB_NODE_PATH: process.execPath,
+        MODELHUB_GOVERNOR_ENABLED: process.env.MODELHUB_GOVERNOR_ENABLED || '1',
       },
     });
     child.unref();
@@ -73,7 +74,10 @@ async function main() {
       detached: true,
       windowsHide: true,
       stdio,
-      env: process.env,
+      env: {
+        ...process.env,
+        MODELHUB_GOVERNOR_ENABLED: process.env.MODELHUB_GOVERNOR_ENABLED || '1',
+      },
     });
     child.unref();
   }

@@ -50,6 +50,7 @@
       <button class="tab" data-tab="aliases" role="tab">🔀 逻辑别名与主备</button>
       <button class="tab" data-tab="bindings" role="tab">🧭 会话默认模型</button>
       <button class="tab" data-tab="ledger" role="tab">📊 用量账本</button>
+      <button class="tab" data-tab="governor" role="tab">🧠 上下文治理</button>
       <button class="tab" data-tab="connect" role="tab">⚡ 多端接入指南</button>
       <button class="tab" data-tab="settings" role="tab">⚙️ 网关设置</button>
     </nav>
@@ -245,6 +246,45 @@
               </thead>
               <tbody id="ledger-tbody"></tbody>
             </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 3.5: 上下文治理 (Context Governor) ==================== -->
+      <section class="panel" id="panel-governor">
+        <div class="panel-header">
+          <div>
+            <div class="gov-title-wrap">
+              <h2>Context Governor 上下文治理中心</h2>
+              <span class="gov-badge" id="gov-status-badge">检测中...</span>
+            </div>
+            <p class="muted">进程内透明编排上下文、保护静态前缀 KV Cache、裁剪重复/超长工具输出（不落盘对话正文）。</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-secondary" id="gov-auto-btn" type="button">自动刷新：开</button>
+            <button class="btn btn-secondary" id="gov-refresh-btn" type="button">↻ 立即刷新</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid" id="gov-kpis"></div>
+
+        <div class="card" id="gov-client-card" style="display:none;margin-bottom:14px;">
+          <div class="card-title-row">
+            <div class="gov-title-wrap">
+              <h3>按客户端独立统计</h3>
+              <div id="gov-client-tabs" class="gov-client-tabs"></div>
+            </div>
+            <button class="btn btn-secondary btn-sm" id="gov-back-all-btn" type="button" style="display:none;">← 切回全部</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title-row">
+            <h3>最近请求压缩明细</h3>
+            <span class="muted small" id="gov-summary-hint">最多展示最近 50 轮（仅内存统计，不落盘正文）</span>
+          </div>
+          <div id="gov-req-list" class="gov-req-list">
+            <div class="empty-state">加载中...</div>
           </div>
         </div>
       </section>

@@ -25,6 +25,7 @@ import {
 } from './store.mjs';
 import { buildCatalog, buildOpenAiModelsList, resolveRoute } from './router.mjs';
 import { checkLocalAuth, detectRequestContext, handleChatCompletions, handleEmbeddings } from './proxy.mjs';
+import { getGovernorStats } from './governor-bridge.mjs';
 import { handleAnthropicCountTokens, handleAnthropicMessages } from './anthropic.mjs';
 import { listAgyModels, loadAgySessions, upsertSlotRecord } from './agy-upstream.mjs';
 import { previewPrivacyMask } from './privacy.mjs';
@@ -605,6 +606,13 @@ export function createModelHubServer(opts = {}) {
           inFlightCount: activeList.length,
           inFlight: activeList,
           draining,
+        }, corsHeaders);
+      }
+
+      if (pathname === '/api/governor/stats' && method === 'GET') {
+        return sendJson(res, 200, {
+          ok: true,
+          ...getGovernorStats(process.env),
         }, corsHeaders);
       }
 

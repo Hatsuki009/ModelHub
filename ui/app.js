@@ -1495,6 +1495,155 @@ async function refreshLedger() {
   }
 }
 
+// ==================== TAB 3.5: 上下文治理 (Context Governor) ====================
+let govActiveClient = 'all';
+let govLastData = null;
+let govAutoRefresh = true;
+let govAutoTimer = null;
+
+function startGovAutoTimer() {
+  if (govAutoTimer) clearInterval(govAutoTimer);
+  govAutoTimer = setInterval(() => {
+    if (govAutoRefresh && $('#panel-governor')?.classList.contains('active')) {
+      refreshGovernor();
+    }
+  }, 5000);
+}
+
+async function refreshGovernor() {
+  try {
+    const data = await api('/api/governor/stats');
+    govLastData = data;
+    renderGovernorPanel(data);
+  } catch (err) {
+    renderGovernorPanel(null);
+  }
+}
+
+function selectGovClient(src) {
+  govActiveClient = src || 'all';
+  if (govLastData) renderGovernorPanel(govLastData);
+}
+
+function renderGovernorPanel(g) {
+  const badge = $('#gov-status-badge');
+  const hint = $('#gov-summary-hint');
+  const kpis = $('#gov-kpis');
+  const clientCard = $('#gov-client-card');
+  const clientTabs = $('#gov-client-tabs');
+  const backBtn = $('#gov-back-all-btn');
+  const list = $('#gov-req-list');
+  if (!badge || !kpis || !list) return;
+
+  if (!g || !g.ok) {
+    badge.textContent = '未连接';
+    badge.className = 'gov-badge gov-badge-off';
+    kpis.innerHTML = '';
+    list.innerHTML = '<div class="empty-state">无法获取 Context Governor 状态</div>';
+    return;
+  }
+
+  badge.textContent = g.enabled ? '全局已开启 · 3738 进程内' : '按请求头开启';
+  badge.className = `gov-badge ${g.enabled ? 'gov-badge-on' : 'gov-badge-idle'}`;
+
+  const allRecent = g.recent || [];
+  const filtered = govActiveClient === 'all'
+    ? allRecent
+    : allRecent.filter((r) => (r.source || 'unknown') === govActiveClient);
+
+  const bySource = g.bySource || [];
+  if (bySource.length > 0) {
+    clientCard.style.display = '';
+    backBtn.style.display = govActiveClient === 'all' ? 'none' : '';
+    clientTabs.innerHTML = [
+      `<button type="button" class="gov-client-tab ${govActiveClient === 'all' ? 'active' : ''}" data-gov-src="all">全部 (${fmtNum(allRecent.length)})</button>`,
+      ...bySource.map((s) => `<button type="button" class="gov-client-tab ${govActiveClient === s.source ? 'active' : ''}" data-gov-src="${escapeHtml(s.source)}">${escapeHtml(s.source)} · ${fmtNum(s.requests)}次 · 省${s.savedPct}%</button>`),
+    ].join('');
+    clientTabs.querySelectorAll('[data-gov-src]').forEach((btn) => {
+      btn.addEventListener('click', () => selectGovClient(btn.dataset.govSrc));
+    });
+  } else {
+    clientCard.style.display = 'none';
+  }
+
+  const origTok = govActiveClient === 'all' ? (g.totalOriginalTokens || 0) : filtered.reduce((a, r) => a + (r.degraded ? 0 : r.originalTokens), 0);
+  const govTok = govActiveClient === 'all' ? (g.totalGovernedTokens || 0) : filtered.reduce((a, r) => a + (r.degraded ? 0 : r.governedTokens), 0);
+  const savedTok = govActiveClient === 'all' ? (g.totalSavedTokens || 0) : (origTok - govTok);
+  const savedPct = origTok > 0 ? Number(((savedTok / origTok) * 100).toFixed(1)) : 0;
+  const barPct = Math.max(0, Math.min(100, savedPct));
+  const govCount = govActiveClient === 'all' ? (g.governedRequests || 0) : filtered.filter((r) => !r.degraded).length;
+  const degCount = govActiveClient === 'all' ? (g.degradedRequests || 0) : filtered.filter((r) => r.degraded).length;
+  const toolOps = (g.totalPrunedTools || 0) + (g.totalDedupedTools || 0) + (g.totalSanitizedTools || 0);
+  const lastEv = filtered[0] || null;
+  const startStr = g.startedAt ? new Date(g.startedAt).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
+
+  kpis.innerHTML = `
+    <div class="kpi-card">
+      <div class="kpi-label">累计节省 Token <span class="gov-pill gov-pill-ok">${savedPct}%</span></div>
+      <div class="kpi-val gov-val-good">${savedTok >= 0 ? '' : '-'}${fmtNum(Math.abs(savedTok))}</div>
+      <div class="gov-progress-track"><div class="gov-progress-fill" style="width:${barPct}%"></div></div>
+      <div class="kpi-sub">原 ${fmtNum(origTok)} → 编排后 ${fmtNum(govTok)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">已编排请求</div>
+      <div class="kpi-val">${fmtNum(govCount)}</div>
+      <div class="kpi-sub">降级直通 ${fmtNum(degCount)} 次 · 启动于 ${escapeHtml(startStr)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">工具降噪 / 冗余裁剪</div>
+      <div class="kpi-val">${fmtNum(toolOps)}</div>
+      <div class="kpi-sub">去噪 ${fmtNum(g.totalSanitizedTools || 0)} · 去重 ${fmtNum(g.totalDedupedTools || 0)} · 裁剪 ${fmtNum(g.totalPrunedTools || 0)} · 丢弃 ${fmtNum(g.totalDropped || 0)} 条</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">最近一次压缩</div>
+      <div class="kpi-val">${lastEv ? `${lastEv.savedTokens >= 0 ? '-' : '+'}${fmtNum(Math.abs(lastEv.savedTokens))}` : '—'}</div>
+      <div class="kpi-sub">${lastEv ? `${escapeHtml(lastEv.source)} · ${escapeHtml(lastEv.model)} · 档位 ${escapeHtml(lastEv.budgetLevel)}` : '等待新请求进入…'}</div>
+    </div>
+  `;
+
+  hint.textContent = `当前视图 ${fmtNum(filtered.length)} 条（最多保留最近 50 轮，仅内存统计，不落盘正文）`;
+
+  if (!filtered.length) {
+    list.innerHTML = '<div class="empty-state">还没有经过 3738 上下文治理的请求，在 DSH 或其他客户端发一句消息立刻可见详细对比。</div>';
+    return;
+  }
+
+  list.innerHTML = filtered.map((r) => {
+    const t = r.ts ? new Date(r.ts).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
+    const savedCls = r.savedTokens > 0 ? 'gov-saved-pos' : (r.savedTokens < 0 ? 'gov-saved-neg' : 'muted');
+    const savedSign = r.savedTokens > 0 ? '省 ' : (r.savedTokens < 0 ? '增 ' : '');
+    const statusHtml = r.degraded
+      ? '<span class="gov-pill gov-pill-warn">降级直通</span>'
+      : '<span class="gov-pill gov-pill-ok">已治理</span>';
+    return `
+      <div class="gov-req-item">
+        <div class="gov-req-top">
+          <div class="gov-req-meta">
+            <span class="gov-req-time num-cell">${escapeHtml(t)}</span>
+            <span class="gov-src-tag">${escapeHtml(r.source || 'unknown')}</span>
+            <code class="gov-model-tag">${escapeHtml(r.model || '-')}</code>
+            <span class="gov-level-tag">档位: ${escapeHtml(r.budgetLevel || 'none')}</span>
+            ${statusHtml}
+          </div>
+          <div class="gov-req-tokens num-cell">
+            <span class="muted">${fmtNum(r.originalTokens)} → ${fmtNum(r.governedTokens)} tok</span>
+            <strong class="${savedCls}">${savedSign}${fmtNum(Math.abs(r.savedTokens || 0))} (${r.savedPct || 0}%)</strong>
+          </div>
+        </div>
+        <div class="gov-req-breakdown">
+          <span>静态前缀 <b>${fmtNum(r.prefixCount || 0)}</b></span>
+          <span>保留消息 <b>${fmtNum(r.keptCount || 0)}</b></span>
+          <span>丢弃旧消息 <b>${fmtNum(r.dropped || 0)}</b></span>
+          <span>工具去噪 <b>${fmtNum(r.sanitizedTools || 0)}</b></span>
+          <span>工具去重 <b>${fmtNum(r.dedupedTools || 0)}</b></span>
+          <span>工具裁剪 <b>${fmtNum(r.prunedTools || 0)}</b></span>
+          ${r.maxTotalTokens ? `<span>硬预算 <b>${fmtNum(r.maxTotalTokens)}</b></span>` : ''}
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
 function renderLedgerKpis(s) {
   $('#ledger-kpis').innerHTML = `
     <div class="kpi-card">
@@ -1969,6 +2118,10 @@ function bindEvents() {
       tab.classList.add('active');
       $(`#panel-${tab.dataset.tab}`).classList.add('active');
       if (tab.dataset.tab === 'ledger') refreshLedger();
+      if (tab.dataset.tab === 'governor') {
+        refreshGovernor();
+        startGovAutoTimer();
+      }
       if (tab.dataset.tab === 'bindings') autoSyncBindingsOnOpen(true);
       if (tab.dataset.tab === 'settings') refreshAutostartStatus();
     });
@@ -1981,6 +2134,7 @@ function bindEvents() {
   $('#global-refresh-btn').addEventListener('click', async () => {
     await refreshAll();
     if ($('#panel-ledger').classList.contains('active')) await refreshLedger();
+    if ($('#panel-governor')?.classList.contains('active')) await refreshGovernor();
     toast('已刷新', 'ok');
   });
 
@@ -2460,6 +2614,13 @@ function bindEvents() {
     $(sel).addEventListener('change', refreshLedger);
   });
   $('#ledger-refresh-btn').addEventListener('click', refreshLedger);
+  $('#gov-refresh-btn')?.addEventListener('click', refreshGovernor);
+  $('#gov-back-all-btn')?.addEventListener('click', () => selectGovClient('all'));
+  $('#gov-auto-btn')?.addEventListener('click', () => {
+    govAutoRefresh = !govAutoRefresh;
+    $('#gov-auto-btn').textContent = `自动刷新：${govAutoRefresh ? '开' : '关'}`;
+    if (govAutoRefresh) refreshGovernor();
+  });
   $('#ledger-clear-btn').addEventListener('click', async () => {
     if (!confirm('确定清空本地所有月份的用量账本文件吗？此操作不可撤销。')) return;
     try {

@@ -1255,3 +1255,254 @@ code {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* ==================== 整体界面质感与 Context Governor 压缩明细 ==================== */
+.topbar {
+  backdrop-filter: blur(10px);
+  box-shadow: 0 1px 0 rgba(15, 23, 42, 0.06);
+}
+
+.tabs {
+  gap: 6px;
+}
+
+.tab {
+  transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.card, .kpi-card {
+  transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
+}
+
+.kpi-card:hover {
+  border-color: rgba(37, 99, 235, 0.28);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.05);
+}
+
+.data-table tbody tr:hover {
+  background: rgba(37, 99, 235, 0.035);
+}
+
+.num-cell, .kpi-val, .gov-mini-val {
+  font-variant-numeric: tabular-nums;
+}
+
+.gov-card {
+  border-left: 3px solid #2563eb;
+}
+
+.gov-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.gov-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.gov-badge-on {
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+}
+
+.gov-badge-idle {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+}
+
+.gov-badge-off {
+  background: rgba(239, 68, 68, 0.12);
+  color: #b91c1c;
+}
+
+.gov-mini-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin: 12px 0 14px;
+}
+
+.gov-mini-kpi {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gov-mini-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.gov-mini-val {
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.gov-val-good, .gov-saved-pos {
+  color: #059669;
+  font-weight: 600;
+}
+
+.gov-saved-neg {
+  color: #d97706;
+}
+
+.gov-pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.gov-pill-ok {
+  background: rgba(16, 185, 129, 0.12);
+  color: #047857;
+}
+
+.gov-pill-warn {
+  background: rgba(245, 158, 11, 0.15);
+  color: #b45309;
+}
+
+@media (max-width: 760px) {
+  .gov-mini-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* ==================== 独立一级 Tab: Context Governor 详情样式 ==================== */
+.gov-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.22);
+  overflow: hidden;
+  margin: 8px 0 6px;
+}
+
+.gov-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #10b981, #2563eb);
+  transition: width 0.3s ease;
+}
+
+.gov-client-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gov-client-tab {
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.gov-client-tab:hover {
+  border-color: #2563eb;
+}
+
+.gov-client-tab.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #fff;
+}
+
+.gov-req-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.gov-req-item {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  background: var(--surface-alt);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.gov-req-item:hover {
+  border-color: rgba(37, 99, 235, 0.35);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.04);
+}
+
+.gov-req-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.gov-req-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gov-req-time {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.gov-src-tag {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgba(37, 99, 235, 0.1);
+  color: #1d4ed8;
+}
+
+.gov-model-tag {
+  font-size: 12px;
+}
+
+.gov-level-tag {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.gov-req-tokens {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.gov-req-breakdown {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.gov-req-breakdown b {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}

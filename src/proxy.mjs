@@ -427,7 +427,9 @@ export async function handleChatCompletions({
   const startTime = Date.now();
   const isStream = Boolean(body?.stream);
   const rawRequestedModel = String(body?.model ?? '').trim();
-  const governor = isGovernorEnabled(req) ? await governChatRequest(body) : null;
+  const governor = isGovernorEnabled(req)
+    ? await governChatRequest(body, { source: requestContext?.clientId || source || 'unknown' })
+    : null;
   const baseBody = governor?.body ?? body;
   const governorHeaders = governor?.headers ?? {};
 

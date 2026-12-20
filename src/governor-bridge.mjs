@@ -209,6 +209,128 @@ function responseHeaders(originalTokens, governedTokens, dropped, degraded) {
   };
 }
 
+const MAX_RECENT_EVENTS = 50;
+const governorStartedAt = new Date().toISOString();
+
+/** @type {{ totalRequests: number, governedRequests: number, degradedRequests: number, totalOriginalTokens: number, totalGovernedTokens: number, totalSavedTokens: number, totalDropped: number, totalPrunedTools: number, totalDedupedTools: number, totalSanitizedTools: number }} */
+const governorTotals = {
+  totalRequests: 0,
+  governedRequests: 0,
+  degradedRequests: 0,
+  totalOriginalTokens: 0,
+  totalGovernedTokens: 0,
+  totalSavedTokens: 0,
+  totalDropped: 0,
+  totalPrunedTools: 0,
+  totalDedupedTools: 0,
+  totalSanitizedTools: 0,
+};
+
+/** @type {Array<{ ts: string, source: string, model: string, originalTokens: number, governedTokens: number, savedTokens: number, savedPct: number, prefixCount: number, keptCount: number, dropped: number, prunedTools: number, dedupedTools: number, sanitizedTools: number, maxTotalTokens: number, budgetLevel: string, budgetSatisfied: boolean, degraded: boolean }>} */
+const recentGovernorEvents = [];
+
+/**
+ * @param {{ source?: string, model?: string, originalTokens: number, governedTokens: number, savedTokens: number, prefixCount?: number, keptCount?: number, dropped: number, prunedTools?: number, dedupedTools?: number, sanitizedTools?: number, maxTotalTokens?: number, budgetLevel: string, budgetSatisfied?: boolean, degraded: boolean }} entry
+ */
+function recordGovernorEvent(entry) {
+  governorTotals.totalRequests += 1;
+  const prunedTools = Number(entry.prunedTools || 0);
+  const dedupedTools = Number(entry.dedupedTools || 0);
+  const sanitizedTools = Number(entry.sanitizedTools || 0);
+  if (entry.degraded) {
+    governorTotals.degradedRequests += 1;
+  } else {
+    governorTotals.governedRequests += 1;
+    governorTotals.totalOriginalTokens += entry.originalTokens;
+    governorTotals.totalGovernedTokens += entry.governedTokens;
+    governorTotals.totalSavedTokens += entry.savedTokens;
+    governorTotals.totalDropped += entry.dropped;
+    governorTotals.totalPrunedTools += prunedTools;
+    governorTotals.totalDedupedTools += dedupedTools;
+    governorTotals.totalSanitizedTools += sanitizedTools;
+  }
+  const savedPct = entry.originalTokens > 0
+    ? Number(((entry.savedTokens / entry.originalTokens) * 100).toFixed(1))
+    : 0;
+  recentGovernorEvents.unshift({
+    ts: new Date().toISOString(),
+    source: String(entry.source || 'unknown'),
+    model: String(entry.model || 'unknown'),
+    originalTokens: entry.originalTokens,
+    governedTokens: entry.governedTokens,
+    savedTokens: entry.savedTokens,
+    savedPct,
+    prefixCount: Number(entry.prefixCount || 0),
+    keptCount: Number(entry.keptCount || 0),
+    dropped: entry.dropped,
+    prunedTools,
+    dedupedTools,
+    sanitizedTools,
+    maxTotalTokens: Number(entry.maxTotalTokens || 0),
+    budgetLevel: entry.budgetLevel,
+    budgetSatisfied: Boolean(entry.budgetSatisfied),
+    degraded: entry.degraded,
+  });
+  if (recentGovernorEvents.length > MAX_RECENT_EVENTS) {
+    recentGovernorEvents.length = MAX_RECENT_EVENTS;
+  }
+}
+
+/**
+ * @param {Record<string, any>} [env]
+ */
+export function getGovernorStats(env = process.env) {
+  const avgSavedPct = governorTotals.totalOriginalTokens > 0
+    ? Number(((governorTotals.totalSavedTokens / governorTotals.totalOriginalTokens) * 100).toFixed(1))
+    : 0;
+  /** @type {Map<string, { source: string, requests: number, governed: number, degraded: number, originalTokens: number, governedTokens: number, savedTokens: number }>} */
+  const bySourceMap = new Map();
+  for (const ev of recentGovernorEvents) {
+    const key = ev.source || 'unknown';
+    let item = bySourceMap.get(key);
+    if (!item) {
+      item = { source: key, requests: 0, governed: 0, degraded: 0, originalTokens: 0, governedTokens: 0, savedTokens: 0 };
+      bySourceMap.set(key, item);
+    }
+    item.requests += 1;
+    if (ev.degraded) {
+      item.degraded += 1;
+    } else {
+      item.governed += 1;
+      item.originalTokens += ev.originalTokens;
+      item.governedTokens += ev.governedTokens;
+      item.savedTokens += ev.savedTokens;
+    }
+  }
+  const bySource = [...bySourceMap.values()].map((item) => ({
+    ...item,
+    savedPct: item.originalTokens > 0 ? Number(((item.savedTokens / item.originalTokens) * 100).toFixed(1)) : 0,
+  })).sort((a, b) => b.requests - a.requests);
+
+  return {
+    enabled: isGovernorEnabled(undefined, env),
+    startedAt: governorStartedAt,
+    ...governorTotals,
+    avgSavedPct,
+    bySource,
+    recent: recentGovernorEvents.slice(),
+  };
+}
+
+export function resetGovernorStats() {
+  governorTotals.totalRequests = 0;
+  governorTotals.governedRequests = 0;
+  governorTotals.degradedRequests = 0;
+  governorTotals.totalOriginalTokens = 0;
+  governorTotals.totalGovernedTokens = 0;
+  governorTotals.totalSavedTokens = 0;
+  governorTotals.totalDropped = 0;
+  governorTotals.totalPrunedTools = 0;
+  governorTotals.totalDedupedTools = 0;
+  governorTotals.totalSanitizedTools = 0;
+  recentGovernorEvents.length = 0;
+}
+
 /**
  * @param {any} body
  * @returns {{
@@ -226,6 +348,15 @@ function responseHeaders(originalTokens, governedTokens, dropped, degraded) {
  */
 function degradedOutcome(body) {
   const originalTokens = estimateFallbackTokens(body?.messages);
+  recordGovernorEvent({
+    model: body?.model,
+    originalTokens,
+    governedTokens: originalTokens,
+    savedTokens: 0,
+    dropped: 0,
+    budgetLevel: 'degraded',
+    degraded: true,
+  });
   return {
     body,
     enabled: true,
@@ -265,7 +396,7 @@ async function loadGovernorModule(modulePath) {
 
 /**
  * @param {any} body
- * @param {{ env?: Record<string, any>, modulePath?: string, governOptions?: Record<string, any> }} [options]
+ * @param {{ env?: Record<string, any>, modulePath?: string, governOptions?: Record<string, any>, source?: string }} [options]
  * @returns {Promise<{
  *   body: any,
  *   enabled: boolean,
@@ -308,6 +439,24 @@ export async function governChatRequest(body, options = {}) {
     if (!preservesP0Invariants(messages, result.messages, pinned, snapshots)) return degradedOutcome(body);
 
     const governedBody = { ...body, messages: result.messages };
+    const budgetLevel = typeof result?.budgetLevel === 'string' ? result.budgetLevel : 'none';
+    recordGovernorEvent({
+      source: options.source,
+      model: body?.model,
+      originalTokens,
+      governedTokens,
+      savedTokens,
+      prefixCount: Number(result?.prefixCount || 0),
+      keptCount: Number(result?.keptCount || 0),
+      dropped,
+      prunedTools: Number(result?.prunedTools || 0),
+      dedupedTools: Number(result?.dedupedTools || 0),
+      sanitizedTools: Number(result?.sanitizedTools || 0),
+      maxTotalTokens: Number(result?.maxTotalTokens || 0),
+      budgetLevel,
+      budgetSatisfied: Boolean(result?.budgetSatisfied),
+      degraded: false,
+    });
     return {
       body: governedBody,
       enabled: true,
@@ -317,7 +466,7 @@ export async function governChatRequest(body, options = {}) {
       savedTokens,
       dropped,
       headers: responseHeaders(originalTokens, governedTokens, dropped, false),
-      budgetLevel: typeof result?.budgetLevel === 'string' ? result.budgetLevel : 'none',
+      budgetLevel,
       budgetSatisfied: Boolean(result?.budgetSatisfied),
     };
   } catch {
