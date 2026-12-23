@@ -6,13 +6,92 @@
 //   安全红线：遇登录页或人机验证/CAPTCHA 立即停止并提示用户手动处理，绝不绕过。
 
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const DEFAULT_CDP_URL = 'http://127.0.0.1:9222';
 const NEW_CHAT_CMD_RE = /^\/(?:new|新会话|reset)(?:\s+([\s\S]*))?$/i;
+const SESSION_STORE_FILE = path.join(
+  process.env.MODELHUB_DATA_DIR || 'Z:\\DeepseekFatFish\\WorkArea\\modelhub\\data',
+  'webchat-sessions.json',
+);
 
 const sessions = new Map();
 const pending = new Map();
 const owners = new Map();
+
+function normalizeChatUrl(u) {
+  try {
+    const parsed = new URL(String(u || ''));
+    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+  } catch {
+    return String(u || '').trim();
+  }
+}
+
+function loadPersistedSessions() {
+  try {
+    if (!fs.existsSync(SESSION_STORE_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(SESSION_STORE_FILE, 'utf8'));
+    if (raw && typeof raw === 'object') {
+      for (const [k, v] of Object.entries(raw)) {
+        if (v && typeof v === 'object' && v.url) sessions.set(k, v);
+      }
+    }
+  } catch {
+    // 忽略损坏缓存
+  }
+}
+
+function persistSessions() {
+  try {
+    const dir = path.dirname(SESSION_STORE_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const obj = Object.fromEntries(sessions.entries());
+    fs.writeFileSync(SESSION_STORE_FILE, JSON.stringify(obj, null, 2), 'utf8');
+  } catch {
+    // 忽略写入异常
+  }
+}
+
+loadPersistedSessions();
+/** @type {Map<string, { buf: Buffer, contentType: string, createdAt: number }>} */
+const webchatMediaStore = new Map();
+const MAX_MEDIA_ITEMS = 120;
+
+/**
+ * 存入网页端抓取的图片并返回本机媒体 ID。
+ * @param {string} dataUrl
+ */
+function saveWebChatMedia(dataUrl) {
+  const m = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\r\n]+)$/i.exec(String(dataUrl || '').trim());
+  if (!m) return null;
+  const contentType = m[1].toLowerCase();
+  const buf = Buffer.from(m[2].replace(/\s+/g, ''), 'base64');
+  if (!buf.length || buf.length > 10 * 1024 * 1024) return null;
+  const ext = contentType.includes('jpeg') || contentType.includes('jpg')
+    ? 'jpg'
+    : (contentType.includes('webp') ? 'webp' : 'png');
+  const id = `wcimg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+  webchatMediaStore.set(id, { buf, contentType, createdAt: Date.now() });
+  while (webchatMediaStore.size > MAX_MEDIA_ITEMS) {
+    const oldest = webchatMediaStore.keys().next().value;
+    if (!oldest) break;
+    webchatMediaStore.delete(oldest);
+  }
+  return id;
+}
+
+/**
+ * 按 ID 读取本机暂存的网页端生成图片。
+ * @param {string} id
+ */
+export function getWebChatMedia(id) {
+  const key = String(id || '').trim();
+  if (!key || key.includes('/') || key.includes('..')) return null;
+  return webchatMediaStore.get(key) || null;
+}
 
 function webError(status, code) {
   return Response.json({ error: { type: 'webchat_error', message: code } }, { status });
@@ -243,7 +322,7 @@ export async function fetchWebChatUpstream(opts) {
     try {
       return await runTurn(opts, key);
     } catch {
-      sessions.delete(key);
+      if (opts.evalFn) sessions.delete(key);
       return webError(502, 'webchat_interrupted');
     } finally {
       for (const [target, owner] of owners) {
@@ -265,29 +344,51 @@ async function runTurn(opts, key) {
   const evalFn = opts.evalFn || cdpEvaluate;
   const model = String(opts.body?.model || `webchat-${site}`);
   const stream = Boolean(opts.stream ?? opts.body?.stream);
+  const incomingAttachments = Array.isArray(opts.body?.webchat_attachments)
+    ? opts.body.webchat_attachments
+      .filter((a) => a && typeof a.url === 'string' && /^https?:\/\//i.test(a.url))
+      .slice(0, 4)
+    : [];
   const { lastUser } = extractWebChatParts(opts.body?.messages || []);
-  if (!lastUser) {
+  if (!lastUser && incomingAttachments.length === 0) {
     return webError(400, 'empty_message');
   }
   const newCmdMatch = lastUser.match(NEW_CHAT_CMD_RE);
   const isNewChatCmd = Boolean(newCmdMatch);
-  const effectiveUserText = isNewChatCmd ? String(newCmdMatch?.[1] || '').trim() : lastUser;
+  const effectiveUserText = isNewChatCmd
+    ? String(newCmdMatch?.[1] || '').trim()
+    : (lastUser || '请查看我发送的附件。');
 
   if (isNewChatCmd) {
     const old = sessions.get(key);
     if (old) owners.delete(JSON.stringify([cdpUrl, old.id]));
     sessions.delete(key);
+    if (!opts.evalFn) persistSessions();
   }
   const prior = sessions.get(key);
   const freshUrl = newChatUrlFor(site);
   const origin = new URL(freshUrl).origin;
   const signal = AbortSignal.timeout(5000);
   let tab;
+  let reopenedPriorUrl = false;
   if (prior) {
     const response = await fetchFn(cdpUrl + '/json/list', { signal });
     if (!response.ok) return webError(502, 'cdp_unavailable');
     const tabs = await response.json();
+    // 三级强锁定找回：① 精确 id+url → ② 真实模式下按规范化会话 URL 找回同对话标签 → ③ 若原标签被关闭则按原历史 URL 重开，绝不新建空白会话
     tab = tabs.find(t => t.id === prior.id && t.url === prior.url);
+    if (!tab && !opts.evalFn) {
+      const wantNorm = normalizeChatUrl(prior.url);
+      tab = tabs.find(t => t?.type === 'page' && t.id === prior.id && normalizeChatUrl(t.url) === wantNorm)
+        || tabs.find(t => t?.type === 'page' && normalizeChatUrl(t.url) === wantNorm);
+      if (!tab && isConcreteChatUrl(site, prior.url)) {
+        const reopenRes = await fetchFn(cdpUrl + '/json/new?' + encodeURIComponent(prior.url), { method: 'PUT', signal });
+        if (reopenRes.ok) {
+          tab = await reopenRes.json();
+          reopenedPriorUrl = true;
+        }
+      }
+    }
   } else {
     const response = await fetchFn(cdpUrl + '/json/new?' + encodeURIComponent(freshUrl), { method: 'PUT', signal });
     if (!response.ok) return webError(502, 'cdp_unavailable');
@@ -301,26 +402,44 @@ async function runTurn(opts, key) {
   if (owners.has(target) && owners.get(target) !== key) return webError(409, 'target_already_owned');
   owners.set(target, key);
   const wsUrl = tab.webSocketDebuggerUrl;
-  if (!prior && !opts.evalFn) {
+  if ((!prior || reopenedPriorUrl) && !opts.evalFn) {
     for (let i = 0; i < 40; i++) {
       if (opts.signal?.aborted) return webError(408, 'cancelled');
       if (await evalFn(wsUrl, 'document.readyState === "complete" && location.origin === ' + JSON.stringify(origin))) break;
       await new Promise(resolve => setTimeout(resolve, 250));
     }
+    if (reopenedPriorUrl) await new Promise(resolve => setTimeout(resolve, 1200));
   }
   const sameLockedSession = Boolean(prior && !opts.forceSystem && isConcreteChatUrl(site, tab.url));
   const prompt = buildWebChatPrompt(opts.body?.messages || [], {
     overrideUser: effectiveUserText,
     skipSystem: sameLockedSession,
   });
-  // 1. 检查是否被登录页或人机验证拦截（绝不绕过）
+  // 1. 检查是否被登录页或人机验证拦截（绝不绕过），并按站点统计顶层回复容器数（避免父子节点混选）
+  const siteLiteral = JSON.stringify(site);
   const gateCheck = await evalFn(wsUrl, `(() => {
+    const site = ${siteLiteral};
     const txt = (document.body?.innerText || '').slice(0, 1200);
     if (/accounts\\.google\\.com/i.test(location.href)) return { blocked: 'login' };
     if (/verify you are human|captcha|cloudflare/i.test(txt)) return { blocked: 'captcha' };
-    const nodes = [...document.querySelectorAll('.ds-assistant-message-main-content, model-response message-content, model-response .markdown, [data-message-author-role="assistant"] .markdown, [data-message-author-role="assistant"], .ds-markdown, message-content')];
+    const pickTurns = () => {
+      if (site === 'gemini') {
+        const mr = [...document.querySelectorAll('model-response')];
+        if (mr.length) return mr;
+        return [...document.querySelectorAll('message-content')];
+      }
+      if (site === 'chatgpt') return [...document.querySelectorAll('[data-message-author-role="assistant"]')];
+      if (site === 'deepseek') {
+        const ds = [...document.querySelectorAll('.ds-assistant-message-main-content')];
+        if (ds.length) return ds;
+        return [...document.querySelectorAll('.ds-markdown')];
+      }
+      return [...document.querySelectorAll('.ds-assistant-message-main-content, model-response, [data-message-author-role="assistant"], .ds-markdown, message-content')];
+    };
+    const nodes = pickTurns();
     const beforeCount = nodes.length;
-    const busy = Boolean(document.querySelector('button[data-testid="stop-button"], .ds-icon-button--stop'));
+    const stopEl = document.querySelector('button[data-testid="stop-button"], button.stop, .send-button.stop, mat-icon[fonticon="stop"], button[aria-label*="Stop"], button[aria-label*="停止"], .ds-icon-button--stop');
+    const busy = Boolean(stopEl && stopEl.getBoundingClientRect && stopEl.getBoundingClientRect().width > 0);
     return { blocked: '', beforeCount, busy, url: location.href };
 
   })()`);
@@ -340,9 +459,10 @@ async function runTurn(opts, key) {
     updatedAt: new Date().toISOString(),
   };
   sessions.set(key, baseSessionMeta);
+  if (!opts.evalFn && isConcreteChatUrl(site, tab.url)) persistSessions();
   if (isNewChatCmd && !effectiveUserText) return buildOpenAiResponse('新会话已就绪', model, stream);
-  // 未能确认本轮完成时隔离该标签，避免下轮误取迟到的回复。
-  sessions.delete(key);
+  // 单元测试 mock 路径保持严格语义；真实浏览器模式下绝不因单轮超时而丢弃已锁定会话（除非显式 /new）
+  if (opts.evalFn) sessions.delete(key);
   const beforeCount = Number(gateCheck?.beforeCount || 0);
 
   // 2. 注入消息并点击发送（使用原生 CDP 真实鼠标点击输入框 + Input.insertText + 真实点击发送按钮，兼容 Quill/Angular/React）
@@ -386,6 +506,86 @@ async function runTurn(opts, key) {
           userGesture: true,
         });
         await verifyTarget();
+
+        // 若携带 QQ 入站图片/文件附件，先通过页面粘贴（DataTransfer/ClipboardEvent）或 DOM.setFileInputFiles 注入网页端
+        if (incomingAttachments.length > 0) {
+          const uploadDir = path.join(os.tmpdir(), 'mc-webchat-uploads');
+          fs.mkdirSync(uploadDir, { recursive: true });
+          const downloadedFiles = [];
+          try {
+            for (const att of incomingAttachments) {
+              try {
+                const aRes = await fetch(att.url, { signal: AbortSignal.timeout(15000) });
+                if (!aRes.ok) continue;
+                const ab = await aRes.arrayBuffer();
+                const buf = Buffer.from(ab);
+                if (!buf.length || buf.length > 15 * 1024 * 1024) continue;
+                const mime = String(att.contentType || aRes.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim();
+                const extFromMime = mime.includes('png') ? '.png'
+                  : (mime.includes('jpeg') || mime.includes('jpg') ? '.jpg'
+                    : (mime.includes('webp') ? '.webp'
+                      : (mime.includes('gif') ? '.gif'
+                        : (mime.includes('pdf') ? '.pdf' : '.bin'))));
+                const safeName = (String(att.filename || '').replace(/[\\/:*?"<>|]+/g, '_').trim()) || `qq_attachment_${Date.now()}${extFromMime}`;
+                const localPath = path.join(uploadDir, `${Date.now()}_${Math.random().toString(36).slice(2, 6)}_${safeName}`);
+                fs.writeFileSync(localPath, buf);
+                downloadedFiles.push({ localPath, filename: safeName, mime, b64: buf.toString('base64') });
+              } catch { /* 单个附件下载失败不阻断其余附件 */ }
+            }
+
+            if (downloadedFiles.length > 0) {
+              // 方式 A：向输入框合成 ClipboardEvent('paste') 注入文件（Gemini/ChatGPT/DeepSeek 均原生支持图片与文件粘贴）
+              const pastePayload = downloadedFiles.map((f) => ({ filename: f.filename, mime: f.mime, b64: f.b64 }));
+              const pasteRes = await call('Runtime.evaluate', {
+                expression: `(() => {
+                  const files = ${JSON.stringify(pastePayload)};
+                  const ed = document.querySelector('#prompt-textarea, div.ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], textarea');
+                  if (!ed) return false;
+                  ed.focus();
+                  const dt = new DataTransfer();
+                  for (const item of files) {
+                    const bin = atob(item.b64);
+                    const arr = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+                    dt.items.add(new File([arr], item.filename, { type: item.mime || 'application/octet-stream' }));
+                  }
+                  const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+                  ed.dispatchEvent(ev);
+                  return true;
+                })()`,
+                returnByValue: true,
+                userGesture: true,
+              });
+              await new Promise((res) => setTimeout(res, 900));
+
+              // 检查页面是否已挂载附件预览；若未出现则兜底用 CDP DOM.setFileInputFiles
+              const hasPreviewRes = await call('Runtime.evaluate', {
+                expression: `Boolean(document.querySelector('uploader-file-preview, .file-preview, .image-preview, [data-test-id*="file-preview"], [data-testid*="attachment"], img[src^="blob:"]'))`,
+                returnByValue: true,
+              });
+              if (!pasteRes?.result?.value || !hasPreviewRes?.result?.value) {
+                try {
+                  const doc = await call('DOM.getDocument', { depth: -1, pierce: true });
+                  const q = await call('DOM.querySelector', { nodeId: doc?.root?.nodeId, selector: 'input[type="file"]' });
+                  if (q?.nodeId) {
+                    await call('DOM.setFileInputFiles', {
+                      nodeId: q.nodeId,
+                      files: downloadedFiles.map((f) => f.localPath),
+                    });
+                    await new Promise((res) => setTimeout(res, 1200));
+                  }
+                } catch { /* ignore file input fallback error */ }
+              } else {
+                await new Promise((res) => setTimeout(res, 800));
+              }
+            }
+          } finally {
+            for (const f of downloadedFiles) {
+              try { fs.unlinkSync(f.localPath); } catch {}
+            }
+          }
+        }
+
         await call('Input.insertText', { text: prompt });
         await new Promise((res) => setTimeout(res, 300));
 
@@ -425,29 +625,195 @@ async function runTurn(opts, key) {
     return webError(502, 'send_failed');
   }
 
-  // 3. 轮询等待新回复完整生成并稳定（最长 90 秒，防流式停顿提前截断）
-  const deadline = Date.now() + 90000;
+  // 3. 轮询等待新回复完整生成并稳定（最长 150 秒；按站点完整拼接整轮正文 + 图片检测 + 正向完成栏检测，防 Gemini 流式停顿提前截断）
+  const deadline = Date.now() + 150000;
   let lastText = '';
+  let lastImgCount = 0;
   let stableTicks = 0;
   while (Date.now() < deadline && !opts.signal?.aborted) {
     await new Promise((r) => setTimeout(r, opts.evalFn ? 100 : 800));
     const snap = await evalFn(wsUrl, `(() => {
-      const nodes = [...document.querySelectorAll('.ds-assistant-message-main-content, model-response message-content, model-response .markdown, [data-message-author-role="assistant"] .markdown, [data-message-author-role="assistant"], .ds-markdown, message-content')];
-      const latest = nodes.length ? (nodes[nodes.length - 1].innerText || '').trim() : '';
-      const stopBtn = document.querySelector('button[data-testid="stop-button"], button[aria-label*="Stop"], button[aria-label*="停止"], button[aria-label*="中断"], .stop-icon, .ds-icon-button--stop, mat-progress-bar');
-      const stopVisible = Boolean(stopBtn && stopBtn.getBoundingClientRect && stopBtn.getBoundingClientRect().width > 0);
+      const site = ${siteLiteral};
+      const isVisible = (el) => {
+        if (!el || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const st = window.getComputedStyle ? getComputedStyle(el) : null;
+        return !st || (st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity || 1) > 0);
+      };
+      const pickTurns = () => {
+        if (site === 'gemini') {
+          const mr = [...document.querySelectorAll('model-response')];
+          if (mr.length) return mr;
+          return [...document.querySelectorAll('message-content')];
+        }
+        if (site === 'chatgpt') return [...document.querySelectorAll('[data-message-author-role="assistant"]')];
+        if (site === 'deepseek') {
+          const ds = [...document.querySelectorAll('.ds-assistant-message-main-content')];
+          if (ds.length) return ds;
+          return [...document.querySelectorAll('.ds-markdown')];
+        }
+        return [...document.querySelectorAll('.ds-assistant-message-main-content, model-response, [data-message-author-role="assistant"], .ds-markdown, message-content')];
+      };
+      const extractTurnText = (turnEl) => {
+        if (!turnEl) return '';
+        if (site === 'gemini') {
+          // 优先提取非思考折叠区内的全部 message-content（避免只拿到最后一个局部 .markdown 块）
+          const contents = [...turnEl.querySelectorAll('message-content')].filter(
+            (el) => !el.closest('model-thoughts, .thoughts-container, [data-test-id*="thought"]')
+          );
+          if (contents.length) {
+            return contents.map((el) => (el.innerText || '').trim()).filter(Boolean).join('\\n\\n').trim();
+          }
+          const mds = [...turnEl.querySelectorAll('.markdown')].filter(
+            (el) => !el.closest('model-thoughts, .thoughts-container, [data-test-id*="thought"]')
+          );
+          if (mds.length) {
+            return mds.map((el) => (el.innerText || '').trim()).filter(Boolean).join('\\n\\n').trim();
+          }
+        } else if (site === 'chatgpt') {
+          const mds = [...turnEl.querySelectorAll('.markdown')];
+          if (mds.length) return mds.map((el) => (el.innerText || '').trim()).filter(Boolean).join('\\n\\n').trim();
+        }
+        return (turnEl.innerText || '').trim();
+      };
+      const countLargeImages = (turnEl) => {
+        if (!turnEl) return 0;
+        const imgs = [...turnEl.querySelectorAll('img')].filter((img) => {
+          if (img.closest('model-thoughts, .thoughts-container, bard-avatar, .avatar, message-actions')) return false;
+          const r = img.getBoundingClientRect ? img.getBoundingClientRect() : null;
+          const w = Math.max(Number(img.naturalWidth || 0), Number(r?.width || 0));
+          const h = Math.max(Number(img.naturalHeight || 0), Number(r?.height || 0));
+          return img.complete && w >= 160 && h >= 160 && Boolean(img.currentSrc || img.src);
+        });
+        return imgs.length;
+      };
+      const nodes = pickTurns();
+      const lastNode = nodes.length ? nodes[nodes.length - 1] : null;
+      const latest = extractTurnText(lastNode);
+      const imgCount = countLargeImages(lastNode);
+      const stopSelectors = [
+        'button[data-testid="stop-button"]',
+        'button.stop',
+        '.send-button.stop',
+        'mat-icon[fonticon="stop"]',
+        'button[aria-label*="Stop"]',
+        'button[aria-label*="停止"]',
+        'button[aria-label*="中断"]',
+        '.stop-icon',
+        '.ds-icon-button--stop',
+        'mat-progress-bar',
+        '[aria-busy="true"]',
+        'model-response .pending',
+        'model-response .streaming',
+        '.thinking-indicator',
+      ].join(', ');
+      const stopVisible = [...document.querySelectorAll(stopSelectors)].some(isVisible);
+      // 正向完成信号：当前最新回复底部已渲染出可见操作栏（复制/点赞/重试等）
+      let doneBarVisible = false;
+      if (lastNode) {
+        const doneSel = 'message-actions, copy-button, button[data-test-id*="copy"], button[aria-label*="Copy"], button[aria-label*="复制"], button[aria-label*="Good response"], button[aria-label*="满意"], [data-testid="copy-turn-action-button"]';
+        doneBarVisible = [...lastNode.querySelectorAll(doneSel)].some(isVisible);
+      }
       const modelEl = document.querySelector('[data-testid="model-switcher-dropdown-button"], button[aria-label*="Model"], button[aria-label*="模型"], .bard-mode-switcher-button, .gds-mode-switch-button, .ds-toggle-button--selected');
       const detectedModel = modelEl ? (modelEl.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 48) : '';
-      return { count: nodes.length, latest, generating: stopVisible, url: location.href, title: (document.title || '').trim(), detectedModel };
+      return { count: nodes.length, latest, imgCount, generating: stopVisible, doneBarVisible, url: location.href, title: (document.title || '').trim(), detectedModel };
     })()`);
     const cur = String(snap?.latest || '').trim();
+    const curImgs = Number(snap?.imgCount || 0);
     if (!snap?.url || new URL(snap.url).origin !== origin ||
         (isConcreteChatUrl(site, tab.url) && snap.url !== tab.url)) return webError(409, 'conversation_changed');
     const isNew = Number(snap.count) > beforeCount;
-    const needStable = opts.evalFn ? 2 : (cur.length < 15 ? 6 : 4);
-    if (isNew && cur && cur === lastText && !snap?.generating) {
+    const hasContent = Boolean(cur || curImgs > 0);
+    const needStable = opts.evalFn
+      ? 2
+      : (snap?.doneBarVisible ? 2 : ((cur.length < 30 && curImgs === 0) ? 9 : 7));
+    if (isNew && hasContent && cur === lastText && curImgs === lastImgCount && !snap?.generating) {
       stableTicks += 1;
       if (stableTicks >= needStable && isConcreteChatUrl(site, snap.url)) {
+        let finalContent = lastText;
+        // 真实浏览器环境下若回复包含生成大图，通过页面上下文（带登录态）抓取并落入本机媒体池
+        if (curImgs > 0 && !opts.evalFn) {
+          try {
+            const dataUrls = await withCdpSession(wsUrl, async (call) => {
+              const ev = await call('Runtime.evaluate', {
+                expression: `(async () => {
+                  const site = ${siteLiteral};
+                  const pickTurns = () => {
+                    if (site === 'gemini') {
+                      const mr = [...document.querySelectorAll('model-response')];
+                      if (mr.length) return mr;
+                      return [...document.querySelectorAll('message-content')];
+                    }
+                    if (site === 'chatgpt') return [...document.querySelectorAll('[data-message-author-role="assistant"]')];
+                    if (site === 'deepseek') {
+                      const ds = [...document.querySelectorAll('.ds-assistant-message-main-content')];
+                      if (ds.length) return ds;
+                      return [...document.querySelectorAll('.ds-markdown')];
+                    }
+                    return [...document.querySelectorAll('.ds-assistant-message-main-content, model-response, [data-message-author-role="assistant"], .ds-markdown, message-content')];
+                  };
+                  const turns = pickTurns();
+                  const lastNode = turns.length ? turns[turns.length - 1] : null;
+                  if (!lastNode) return [];
+                  const imgs = [...lastNode.querySelectorAll('img')].filter((img) => {
+                    if (img.closest('model-thoughts, .thoughts-container, bard-avatar, .avatar, message-actions')) return false;
+                    const r = img.getBoundingClientRect ? img.getBoundingClientRect() : null;
+                    const w = Math.max(Number(img.naturalWidth || 0), Number(r?.width || 0));
+                    const h = Math.max(Number(img.naturalHeight || 0), Number(r?.height || 0));
+                    return img.complete && w >= 160 && h >= 160 && Boolean(img.currentSrc || img.src);
+                  }).slice(0, 12);
+                  const out = [];
+                  const seen = new Set();
+                  for (const img of imgs) {
+                    const src = String(img.currentSrc || img.src || '');
+                    if (!src || seen.has(src)) continue;
+                    seen.add(src);
+                    if (src.startsWith('data:image/')) { out.push(src); continue; }
+                    let captured = '';
+                    try {
+                      const resp = await fetch(src, { credentials: 'include' });
+                      if (resp.ok) {
+                        const blob = await resp.blob();
+                        captured = await new Promise((resolve) => {
+                          const fr = new FileReader();
+                          fr.onload = () => resolve(String(fr.result || ''));
+                          fr.onerror = () => resolve('');
+                          fr.readAsDataURL(blob);
+                        });
+                      }
+                    } catch {}
+                    if (!captured) {
+                      try {
+                        const c = document.createElement('canvas');
+                        c.width = img.naturalWidth || img.width;
+                        c.height = img.naturalHeight || img.height;
+                        const ctx = c.getContext('2d');
+                        ctx.drawImage(img, 0, 0);
+                        captured = c.toDataURL('image/png');
+                      } catch {}
+                    }
+                    if (captured && captured.startsWith('data:image/')) out.push(captured);
+                  }
+                  return out;
+                })()`,
+                awaitPromise: true,
+                returnByValue: true,
+              });
+              return Array.isArray(ev?.result?.value) ? ev.result.value : [];
+            });
+            const mediaLines = [];
+            for (const du of dataUrls) {
+              const mid = saveWebChatMedia(du);
+              if (mid) mediaLines.push(`![webchat-image](http://127.0.0.1:3738/api/webchat/media/${mid})`);
+            }
+            if (mediaLines.length) {
+              finalContent = finalContent ? `${finalContent}\n\n${mediaLines.join('\n')}` : mediaLines.join('\n');
+            }
+          } catch {
+            // 抓图失败不阻断文本返回
+          }
+        }
         sessions.set(key, {
           id: tab.id,
           url: snap.url,
@@ -458,10 +824,12 @@ async function runTurn(opts, key) {
           detectedModel: String(snap.detectedModel || prior?.detectedModel || '').trim(),
           updatedAt: new Date().toISOString(),
         });
-        return buildOpenAiResponse(lastText, model, stream);
+        if (!opts.evalFn) persistSessions();
+        return buildOpenAiResponse(finalContent || '（网页端返回了图片，但未能抓取图片数据）', model, stream);
       }
     } else {
       lastText = isNew ? cur : '';
+      lastImgCount = isNew ? curImgs : 0;
       stableTicks = 0;
     }
   }

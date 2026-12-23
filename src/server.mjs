@@ -28,7 +28,7 @@ import { checkLocalAuth, detectRequestContext, handleChatCompletions, handleEmbe
 import { getGovernorStats } from './governor-bridge.mjs';
 import { handleAnthropicCountTokens, handleAnthropicMessages } from './anthropic.mjs';
 import { listAgyModels, loadAgySessions, upsertSlotRecord } from './agy-upstream.mjs';
-import { listWebChatSessions, refreshWebChatSessions } from './webchat-upstream.mjs';
+import { getWebChatMedia, listWebChatSessions, refreshWebChatSessions } from './webchat-upstream.mjs';
 import { previewPrivacyMask } from './privacy.mjs';
 import { probeChatEndpoint, probeProvider } from './probe.mjs';
 import { appendLedger, clearLedger, queryLedger } from './ledger.mjs';
@@ -1120,6 +1120,20 @@ export function createModelHubServer(opts = {}) {
           return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
         }
         return sendJson(res, 200, { ok: true, sessions: listWebChatSessions(), openTabs: [] }, corsHeaders);
+      }
+
+      if (pathname.startsWith('/api/webchat/media/') && method === 'GET') {
+        const mediaId = decodeURIComponent(pathname.slice('/api/webchat/media/'.length));
+        const media = getWebChatMedia(mediaId);
+        if (!media) return sendJson(res, 404, { ok: false, error: 'media_not_found' }, corsHeaders);
+        res.writeHead(200, {
+          'content-type': media.contentType,
+          'content-length': String(media.buf.length),
+          'cache-control': 'private, max-age=3600',
+          ...corsHeaders,
+        });
+        res.end(media.buf);
+        return;
       }
 
       // --- 逻辑别名与主备管理 ---
