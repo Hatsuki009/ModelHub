@@ -10,7 +10,7 @@ test('账本追加、筛选与多维聚合统计', () => {
   try {
     appendLedger(dir, {
       requestId: 'r1',
-      source: 'fishmem-studio',
+      source: 'memorycore-studio',
       requestedModel: 'chat-fast',
       providerId: 'deepseek',
       providerName: 'DeepSeek',

@@ -1,4 +1,4 @@
-// modelhub/src/bindings.mjs —— 三级联动模型策略（客户端 → 工作区 → 会话）与本机 DSH / fishmem 会话自动发现
+// modelhub/src/bindings.mjs —— 三级联动模型策略（客户端 → 工作区 → 会话）与本机 DSH / memorycore 会话自动发现
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -19,9 +19,9 @@ export const DEFAULT_CLIENTS = [
     note: '本机 DeepSeek Harness，可自动扫描 ~/.dsh/sessions 下的工作区与会话',
   },
   {
-    id: 'fishmem-studio',
+    id: 'memorycore-studio',
     name: 'MemoryCore Studio',
-    kind: 'fishmem',
+    kind: 'memorycore',
     defaultModel: '',
     overrideMode: 'when-set',
     note: '本机独立记忆工作台 (3737)，请求自动携带工作区与会话上下文',
@@ -578,14 +578,14 @@ function decodeFallbackDshWsDir(dirName) {
 }
 
 /**
- * 自动发现本机 DSH（~/.dsh/sessions）与 fishmem Studio（memory/studio/sessions）的工作区和会话，
+ * 自动发现本机 DSH（~/.dsh/sessions）与 memorycore Studio（memory/studio/sessions）的工作区和会话，
  * 以非破坏方式合并进 bindings.json（绝不覆盖用户已设置的模型绑定）。
  */
 export function discoverLocalContexts(dataDir, opts = {}) {
   const dshDir = resolve(opts.dshDir || defaultDshDir());
-  const defaultFishmemRoot = process.env.FISHMEM_MEMORY_DIR
-    || resolve(HERE, '..', '..', 'fishmem', 'memory');
-  const fishmemRoot = resolve(opts.fishmemRoot || defaultFishmemRoot);
+  const defaultMemoryCoreRoot = process.env.MEMORYCORE_MEMORY_DIR
+    || resolve(HERE, '..', '..', 'memorycore', 'memory');
+  const memorycoreRoot = resolve(opts.memorycoreRoot || defaultMemoryCoreRoot);
   const includeTemp = Boolean(opts.includeTemp);
   const maxSessionsPerWorkspace = Number(opts.maxSessionsPerWorkspace) || 25;
 
@@ -731,21 +731,21 @@ export function discoverLocalContexts(dataDir, opts = {}) {
     }
   }
 
-  // 2. 发现本机 fishmem Studio 会话（只读）
-  const fishSessDir = join(fishmemRoot, 'studio', 'sessions');
-  const fishProviders = safeReadJson(join(fishmemRoot, 'studio', 'providers.json'), []);
+  // 2. 发现本机 memorycore Studio 会话（只读）
+  const fishSessDir = join(memorycoreRoot, 'studio', 'sessions');
+  const fishProviders = safeReadJson(join(memorycoreRoot, 'studio', 'providers.json'), []);
   const fishProvMap = new Map(Array.isArray(fishProviders) ? fishProviders.map((p) => [p.id, p]) : []);
   if (existsSync(fishSessDir)) {
-    ensureClient('fishmem-studio', DEFAULT_CLIENTS[1]);
+    ensureClient('memorycore-studio', DEFAULT_CLIENTS[1]);
     const files = readdirSync(fishSessDir).filter((f) => f.endsWith('.json'));
     if (files.length) {
-      const wsObj = mergeWorkspace('fishmem-studio', fishmemRoot, 'MemoryCore 主记忆库', localIsoNow());
+      const wsObj = mergeWorkspace('memorycore-studio', memorycoreRoot, 'MemoryCore 主记忆库', localIsoNow());
       for (const f of files) {
         const obj = safeReadJson(join(fishSessDir, f), null);
         if (!obj || typeof obj.id !== 'string') continue;
         const pObj = fishProvMap.get(obj.providerId);
         const isHub = Boolean(pObj && /^https?:\/\/(127\.0\.0\.1|localhost):3738/i.test(String(pObj.baseUrl || '')));
-        mergeSession('fishmem-studio', wsObj.key, obj.id, {
+        mergeSession('memorycore-studio', wsObj.key, obj.id, {
           title: obj.title || obj.id,
           lastSeenAt: obj.updatedAt || obj.createdAt || localIsoNow(),
           clientProvider: isHub ? 'modelhub' : (obj.providerId || ''),
@@ -761,7 +761,7 @@ export function discoverLocalContexts(dataDir, opts = {}) {
     discoveredWorkspaces,
     discoveredSessions,
     dshFound: existsSync(dshSessRoot),
-    fishmemFound: existsSync(fishSessDir),
+    memorycoreFound: existsSync(fishSessDir),
     ...buildBindingsView(saved),
   };
 }

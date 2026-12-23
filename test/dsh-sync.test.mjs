@@ -78,7 +78,7 @@ test('DSH 路线 B 全链路：注册 modelhub 供应商（幂等+备份）+ 读
     }
 
     // 2. 扫描发现：读出真实标题 + 最新 model/selection
-    const disc = discoverLocalContexts(dataDir, { dshDir: fakeDsh, fishmemRoot: join(root, 'no-fish') });
+    const disc = discoverLocalContexts(dataDir, { dshDir: fakeDsh, memorycoreRoot: join(root, 'no-fish') });
     assert.equal(disc.discoveredWorkspaces, 1);
     assert.equal(disc.discoveredSessions, 2);
 

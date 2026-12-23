@@ -51,7 +51,7 @@ test('IM identity, one embedded governance pass and no web fallback', async t =>
   const identity = { 'x-session-id': 'bot1-a-1', 'x-memorycore-persona': 'maomao' };
   for (const invalid of [
     { 'x-memorycore-persona': '../invalid' }, { 'x-cg-session-id': 'other' },
-    { 'x-modelhub-session': 'other' }, { 'x-fishmem-persona': 'other' },
+    { 'x-modelhub-session': 'other' }, { 'x-persona-id': 'other' },
   ]) assert.equal(await post({ ...identity, ...invalid }), 400);
   assert.equal(await post({}, 'web-first'), 400);
   assert.equal(calls.length, 0);

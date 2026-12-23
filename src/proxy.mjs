@@ -156,7 +156,7 @@ export function checkLocalAuth(req, settings) {
 /**
  * 三级来源识别：
  *   1. X-ModelHub-Source / X-Client-Source 请求头
- *   2. 令牌标签（localTokens label）或 Bearer key 前缀 `mh-<source>`（如 mh-cursor / mh-dsh / mh-fishmem）
+ *   2. 令牌标签（localTokens label）或 Bearer key 前缀 `mh-<source>`（如 mh-cursor / mh-dsh / mh-memorycore）
  *   3. User-Agent 兜底推断
  */
 export function detectSource(req, settings, matchedLabel = '') {
@@ -184,7 +184,7 @@ export function detectSource(req, settings, matchedLabel = '') {
   if (ua.includes('claude-code') || ua.includes('claude-cli')) return 'claude-code';
   if (ua.includes('anthropic')) return 'anthropic-sdk';
   if (ua.includes('memorycore')) return 'memorycore';
-  if (ua.includes('fishmem')) return 'fishmem';
+  if (ua.includes('memorycore')) return 'memorycore';
   if (ua.includes('cursor')) return 'cursor';
   if (ua.includes('dsh')) return 'dsh';
   if (ua.includes('openai/python') || ua.includes('python-httpx') || ua.includes('python-requests')) return 'python-sdk';
@@ -422,7 +422,7 @@ function sendOpenAiError(res, status, message, type = 'modelhub_error', extraHea
 function readWebIdentity(headers) {
   const sessions = ['x-session-id', 'x-modelhub-session', 'x-cg-session-id', 'x-cg-session']
     .map(name => headers[name]).filter(value => value !== undefined);
-  const personas = ['x-memorycore-persona', 'x-fishmem-persona']
+  const personas = ['x-memorycore-persona', 'x-persona-id']
     .map(name => headers[name]).filter(value => value !== undefined);
   if (sessions.some(value => typeof value !== 'string' || /[,\x00-\x1f\x7f]/.test(safeDecodeHeader(value)) || !safeDecodeHeader(value).trim())
       || personas.some(value => typeof value !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,39}$/i.test(value))

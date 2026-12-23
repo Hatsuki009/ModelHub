@@ -246,7 +246,7 @@ export function buildOpenAiModelsList(providers, aliases, settings = {}) {
 }
 
 /**
- * 面向管理后台与 fishmem Studio 一键接入的目录摘要。
+ * 面向管理后台与 memorycore Studio 一键接入的目录摘要。
  */
 export function buildCatalog(providers, aliases) {
   const providerMap = new Map(providers.map((p) => [p.id, p]));

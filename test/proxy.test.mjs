@@ -180,7 +180,7 @@ test('端到端网关测试：非流式 / SSE流式 / 主备切换 / 密钥脱�
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'x-modelhub-source': 'fishmem-studio',
+        'x-modelhub-source': 'memorycore-studio',
       },
       body: JSON.stringify({
         model: 'chat-fast',
@@ -216,7 +216,7 @@ test('端到端网关测试：非流式 / SSE流式 / 主备切换 / 密钥脱�
     // 5. Embeddings 透传
     const rEmb = await fetch(`${info.gatewayUrl}/embeddings`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: 'Bearer mh-fishmem-embed' },
+      headers: { 'content-type': 'application/json', authorization: 'Bearer mh-memorycore-embed' },
       body: JSON.stringify({ model: 'mock-embed', input: 'hello world' }),
     });
     assert.equal(rEmb.status, 200);
@@ -230,9 +230,9 @@ test('端到端网关测试：非流式 / SSE流式 / 主备切换 / 密钥脱�
     assert.equal(ledger.summary.fallbackRequests, 1);
     const sources = new Set(ledger.bySource.map((s) => s.key));
     assert.ok(sources.has('cursor'));
-    assert.ok(sources.has('fishmem-studio'));
+    assert.ok(sources.has('memorycore-studio'));
     assert.ok(sources.has('dsh'));
-    assert.ok(sources.has('fishmem-embed'));
+    assert.ok(sources.has('memorycore-embed'));
 
     // 7. 供应商一键测速
     const probeRes = await fetch(`${info.url}/api/providers/primary-p/probe`, {

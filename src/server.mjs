@@ -755,7 +755,7 @@ export function createModelHubServer(opts = {}) {
         const body = await readJsonBody(req);
         const result = discoverLocalContexts(dataDir, {
           dshDir: body?.dshDir || undefined,
-          fishmemRoot: body?.fishmemRoot || undefined,
+          memorycoreRoot: body?.memorycoreRoot || undefined,
           includeTemp: Boolean(body?.includeTemp),
           maxSessionsPerWorkspace: body?.maxSessionsPerWorkspace,
         });

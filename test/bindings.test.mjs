@@ -92,11 +92,11 @@ test('三级继承规则：会话 → 工作区 → 客户端，会话默认按�
   }
 });
 
-test('自动发现 DSH (.zstd) 与 fishmem 会话，且重复扫描不覆盖已有模型绑定', () => {
+test('自动发现 DSH (.zstd) 与 memorycore 会话，且重复扫描不覆盖已有模型绑定', () => {
   const root = mkdtempSync(join(tmpdir(), 'modelhub-disc-'));
   const dataDir = join(root, 'data');
   const fakeDsh = join(root, '.dsh');
-  const fakeFish = join(root, 'fishmem-mem');
+  const fakeFish = join(root, 'memorycore-mem');
 
   try {
     const sDir = join(fakeDsh, 'sessions', '--Z-Proj-Demo--', 'session-abc');
@@ -118,14 +118,14 @@ test('自动发现 DSH (.zstd) 与 fishmem 会话，且重复扫描不覆盖已�
       updatedAt: '2026-12-02T11:00:00+08:00',
     }), 'utf8');
 
-    const first = discoverLocalContexts(dataDir, { dshDir: fakeDsh, fishmemRoot: fakeFish });
+    const first = discoverLocalContexts(dataDir, { dshDir: fakeDsh, memorycoreRoot: fakeFish });
     assert.equal(first.discoveredWorkspaces, 2);
     assert.equal(first.discoveredSessions, 2);
 
     const expectedWsKey = hasZstd ? 'C:\\Proj\\Demo' : 'Z-Proj-Demo';
     // 给发现的工作区设置默认模型后再次扫描，不能被重置
     upsertWorkspace(dataDir, { clientId: 'dsh', key: expectedWsKey, defaultModel: 'chat-pro' });
-    const second = discoverLocalContexts(dataDir, { dshDir: fakeDsh, fishmemRoot: fakeFish });
+    const second = discoverLocalContexts(dataDir, { dshDir: fakeDsh, memorycoreRoot: fakeFish });
     assert.equal(second.discoveredWorkspaces, 0);
     const dshClient = second.clients.find((c) => c.id === 'dsh');
     const ws = dshClient.workspaces.find((w) => w.key === expectedWsKey);
@@ -175,16 +175,16 @@ test('端到端网关实时按 三级绑定 路由并支持 URL 编码中文工�
       { id: 'alias-sess', name: '会话覆盖', enabled: true, targets: [{ providerId: 'p1', model: 'model-sess', enabled: true }] },
     ]);
 
-    const cnWs = 'Z:\\中文工作区\\fishmem';
-    upsertWorkspace(dir, { clientId: 'fishmem-studio', key: cnWs, defaultModel: 'alias-ws' });
-    upsertSession(dir, { clientId: 'fishmem-studio', workspaceKey: cnWs, sessionKey: 's-override', defaultModel: 'alias-sess' });
+    const cnWs = 'Z:\\中文工作区\\memorycore';
+    upsertWorkspace(dir, { clientId: 'memorycore-studio', key: cnWs, defaultModel: 'alias-ws' });
+    upsertSession(dir, { clientId: 'memorycore-studio', workspaceKey: cnWs, sessionKey: 's-override', defaultModel: 'alias-sess' });
 
     // 未单独配置的会话 s-default → 继承工作区 alias-ws → model-ws
     const r1 = await fetch(`${info.gatewayUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'x-modelhub-source': 'fishmem-studio',
+        'x-modelhub-source': 'memorycore-studio',
         'x-modelhub-workspace': encodeURIComponent(cnWs),
         'x-modelhub-session': 's-default',
       },
@@ -199,7 +199,7 @@ test('端到端网关实时按 三级绑定 路由并支持 URL 编码中文工�
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'x-modelhub-source': 'fishmem-studio',
+        'x-modelhub-source': 'memorycore-studio',
         'x-modelhub-workspace': encodeURIComponent(cnWs),
         'x-modelhub-session': 's-override',
       },
