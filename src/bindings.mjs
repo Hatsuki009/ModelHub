@@ -20,7 +20,7 @@ export const DEFAULT_CLIENTS = [
   },
   {
     id: 'fishmem-studio',
-    name: 'fishmem Studio',
+    name: 'MemoryCore Studio',
     kind: 'fishmem',
     defaultModel: '',
     overrideMode: 'when-set',
@@ -739,7 +739,7 @@ export function discoverLocalContexts(dataDir, opts = {}) {
     ensureClient('fishmem-studio', DEFAULT_CLIENTS[1]);
     const files = readdirSync(fishSessDir).filter((f) => f.endsWith('.json'));
     if (files.length) {
-      const wsObj = mergeWorkspace('fishmem-studio', fishmemRoot, 'fishmem 主记忆库', localIsoNow());
+      const wsObj = mergeWorkspace('fishmem-studio', fishmemRoot, 'MemoryCore 主记忆库', localIsoNow());
       for (const f of files) {
         const obj = safeReadJson(join(fishSessDir, f), null);
         if (!obj || typeof obj.id !== 'string') continue;

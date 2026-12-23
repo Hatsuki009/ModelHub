@@ -22,10 +22,11 @@ const moduleCache = new Map();
  * @returns {boolean}
  */
 export function isGovernorEnabled(req, env = process.env) {
-  if (String(env?.[GOVERNOR_ENABLED_ENV] ?? '').trim() === '1') return true;
   const rawHeader = req?.headers?.[GOVERNOR_REQUEST_HEADER];
-  const header = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
-  return String(header ?? '').trim() === '1';
+  const header = String(Array.isArray(rawHeader) ? rawHeader[0] : (rawHeader ?? '')).trim().toLowerCase();
+  if (header === '0' || header === 'false' || header === 'off') return false;
+  if (header === '1' || header === 'true' || header === 'on') return true;
+  return String(env?.[GOVERNOR_ENABLED_ENV] ?? '').trim() === '1';
 }
 
 /**

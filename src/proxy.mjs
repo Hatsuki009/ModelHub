@@ -16,6 +16,7 @@ import {
   transformResponseStream,
 } from './anthropic-upstream.mjs';
 import { fetchAgyCliUpstream, isAgyCliProvider } from './agy-upstream.mjs';
+import { fetchWebChatUpstream, isWebChatProvider } from './webchat-upstream.mjs';
 import { governChatRequest, isGovernorEnabled } from './governor-bridge.mjs';
 
 export function buildUpstreamUrl(baseUrl, pathSuffix) {
@@ -182,6 +183,7 @@ export function detectSource(req, settings, matchedLabel = '') {
   const ua = String(req.headers?.['user-agent'] ?? '').toLowerCase();
   if (ua.includes('claude-code') || ua.includes('claude-cli')) return 'claude-code';
   if (ua.includes('anthropic')) return 'anthropic-sdk';
+  if (ua.includes('memorycore')) return 'memorycore';
   if (ua.includes('fishmem')) return 'fishmem';
   if (ua.includes('cursor')) return 'cursor';
   if (ua.includes('dsh')) return 'dsh';
@@ -219,6 +221,8 @@ export function detectRequestContext(req, settings, matchedLabel = '') {
   const sessionKey = safeDecodeHeader(
     req.headers?.['x-modelhub-session']
     ?? req.headers?.['x-session-id']
+    ?? req.headers?.['x-cg-session-id']
+    ?? req.headers?.['x-cg-session']
     ?? '',
   );
   const bypassBinding = /^(1|true|yes)$/i.test(String(req.headers?.['x-modelhub-bypass-binding'] ?? '').trim());
@@ -329,9 +333,15 @@ export function extractErrorSnippet(rawText, status) {
  *     调用方（Failover / 脱敏还原 / 记账）无需感知协议差异。
  *   - 自动判定模式下若中转不支持 `/messages`（404/405），对同一候选回退 OpenAI 协议。
  */
-export async function fetchUpstreamChat(provider, payload, { isStream = false, signal, dataDir = '' } = {}) {
+export async function fetchUpstreamChat(provider, payload, { isStream = false, signal, dataDir = '', forceWebChatSystem = false, webIdentity } = {}) {
   if (isAgyCliProvider(provider)) {
     return fetchAgyCliUpstream(provider, payload, { isStream, signal, dataDir });
+  }
+  if (isWebChatProvider(provider)) {
+    return fetchWebChatUpstream({
+      provider, body: payload, stream: isStream, forceSystem: forceWebChatSystem,
+      signal, ...webIdentity,
+    });
   }
 
   await preflightLoopbackUpstream(provider.baseUrl);
@@ -408,9 +418,22 @@ function sendOpenAiError(res, status, message, type = 'modelhub_error', extraHea
   res.end(payload);
 }
 
-/**
- * 转发 `/v1/chat/completions`（支持非流式 + SSE 流式 + 主备切换 + 实测用量记账）。
- */
+// 仅将已验证的会话标识传给本地网页适配器，避免向外部上游转发客户端头。
+function readWebIdentity(headers) {
+  const sessions = ['x-session-id', 'x-modelhub-session', 'x-cg-session-id', 'x-cg-session']
+    .map(name => headers[name]).filter(value => value !== undefined);
+  const personas = ['x-memorycore-persona', 'x-fishmem-persona']
+    .map(name => headers[name]).filter(value => value !== undefined);
+  if (sessions.some(value => typeof value !== 'string' || /[,\x00-\x1f\x7f]/.test(safeDecodeHeader(value)) || !safeDecodeHeader(value).trim())
+      || personas.some(value => typeof value !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,39}$/i.test(value))
+      || new Set(sessions.map(safeDecodeHeader)).size > 1 || new Set(personas).size > 1) {
+    return null;
+  }
+  const sessionId = safeDecodeHeader(sessions[0]);
+  const personaId = personas[0] || '';
+  return { sessionId, personaId, headers: { 'x-session-id': sessionId, 'x-memorycore-persona': personaId } };
+}
+
 export async function handleChatCompletions({
   req,
   res,
@@ -427,6 +450,8 @@ export async function handleChatCompletions({
   const startTime = Date.now();
   const isStream = Boolean(body?.stream);
   const rawRequestedModel = String(body?.model ?? '').trim();
+  const webIdentity = readWebIdentity(req.headers ?? {});
+  if (!webIdentity) return sendOpenAiError(res, 400, '会话或角色标识无效或冲突', 'invalid_request_error', corsHeaders);
   const governor = isGovernorEnabled(req)
     ? await governChatRequest(body, { source: requestContext?.clientId || source || 'unknown' })
     : null;
@@ -493,6 +518,10 @@ export async function handleChatCompletions({
   for (let i = 0; i < candidates.length; i += 1) {
     const cand = candidates[i];
     const provider = cand.provider;
+    const webChat = isWebChatProvider(provider);
+    if (webChat && (!webIdentity.sessionId || !webIdentity.personaId)) {
+      return sendOpenAiError(res, 400, '网页通道需要会话及角色标识', 'invalid_request_error', corsHeaders);
+    }
     const upstreamModel = cand.model;
     const isLast = i === candidates.length - 1;
     const fallbackUsed = i > 0;
@@ -523,6 +552,8 @@ export async function handleChatCompletions({
         isStream,
         signal: controller.signal,
         dataDir,
+        forceWebChatSystem: String(req?.headers?.['x-webchat-force-system'] || '').trim() === '1',
+        webIdentity,
       });
       const bridgeHeader = upstreamRes.headers.get('x-modelhub-protocol-bridge');
 
@@ -537,7 +568,7 @@ export async function handleChatCompletions({
           provider,
           upstreamModel,
         };
-        if (!isLast && shouldFailoverStatus(upstreamRes.status, settings, errText)) {
+        if (!webChat && !isLast && shouldFailoverStatus(upstreamRes.status, settings, errText)) {
           continue;
         }
         // 不切换或已是最后一个候选，直接返回上游原始错误
@@ -560,6 +591,7 @@ export async function handleChatCompletions({
         });
         res.writeHead(upstreamRes.status, {
           'content-type': lastFailure.contentType,
+          ...(webChat ? { 'x-modelhub-no-replay': '1' } : {}),
           ...corsHeaders,
           ...governorHeaders,
           'x-modelhub-request-id': requestId,
@@ -868,7 +900,7 @@ export async function handleChatCompletions({
         });
         return;
       }
-      if (!isLast && settings?.enableFailover !== false) {
+      if (!webChat && !isLast && settings?.enableFailover !== false) {
         continue;
       }
       appendLedger(dataDir, {
@@ -889,6 +921,7 @@ export async function handleChatCompletions({
         error: lastFailure.snippet,
       });
       return sendOpenAiError(res, 502, lastFailure.snippet, 'upstream_error', {
+        ...(webChat ? { 'x-modelhub-no-replay': '1' } : {}),
         ...corsHeaders,
         ...governorHeaders,
         'x-modelhub-request-id': requestId,

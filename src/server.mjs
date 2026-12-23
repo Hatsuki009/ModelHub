@@ -28,6 +28,7 @@ import { checkLocalAuth, detectRequestContext, handleChatCompletions, handleEmbe
 import { getGovernorStats } from './governor-bridge.mjs';
 import { handleAnthropicCountTokens, handleAnthropicMessages } from './anthropic.mjs';
 import { listAgyModels, loadAgySessions, upsertSlotRecord } from './agy-upstream.mjs';
+import { listWebChatSessions, refreshWebChatSessions } from './webchat-upstream.mjs';
 import { previewPrivacyMask } from './privacy.mjs';
 import { probeChatEndpoint, probeProvider } from './probe.mjs';
 import { appendLedger, clearLedger, queryLedger } from './ledger.mjs';
@@ -1065,11 +1066,21 @@ export function createModelHubServer(opts = {}) {
       if (pathname === '/api/agy/status' && method === 'GET') {
         const providerId = sanitizeId(urlObj.searchParams.get('providerId') || '');
         const forceRefresh = urlObj.searchParams.get('refresh') === '1';
+        const slotsOnly = urlObj.searchParams.get('slotsOnly') === '1';
+        const sessions = loadAgySessions(dataDir);
+        if (slotsOnly) {
+          return sendJson(res, 200, {
+            ok: true,
+            modelsOk: true,
+            modelsError: '',
+            models: [],
+            slots: sessions.slots || {},
+          }, corsHeaders);
+        }
         const prov = providerId
           ? loadProviders(dataDir).find((p) => p.id === providerId) || null
           : null;
         const modelsRes = await listAgyModels(prov, { forceRefresh });
-        const sessions = loadAgySessions(dataDir);
         return sendJson(res, 200, {
           ok: true,
           modelsOk: modelsRes.ok,
@@ -1099,6 +1110,16 @@ export function createModelHubServer(opts = {}) {
           record,
           slots: sessions.slots || {},
         }, corsHeaders);
+      }
+
+      // --- 网页端桥接（webchat://）已锁定会话与浏览器标签摘要 ---
+      if (pathname === '/api/webchat/sessions' && method === 'GET') {
+        const forceRefresh = urlObj.searchParams.get('refresh') === '1';
+        if (forceRefresh) {
+          const data = await refreshWebChatSessions();
+          return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
+        }
+        return sendJson(res, 200, { ok: true, sessions: listWebChatSessions(), openTabs: [] }, corsHeaders);
       }
 
       // --- 逻辑别名与主备管理 ---

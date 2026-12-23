@@ -1137,7 +1137,7 @@ function renderBindings() {
 
   const cListEl = $('#bind-clients-list');
   if (!clients.length) {
-    cListEl.innerHTML = '<div class="empty-state">暂无客户端，点右上角「+ 新增」或点击「扫描本机 DSH / fishmem 会话」。</div>';
+    cListEl.innerHTML = '<div class="empty-state">暂无客户端，点右上角「+ 新增」或点击「扫描本机 DSH / MemoryCore 会话」。</div>';
   } else {
     cListEl.innerHTML = clients.map((c) => {
       const selected = c.id === state.selectedClientId;
@@ -1233,7 +1233,7 @@ function renderBindings() {
   if (!activeClient) {
     wsListEl.innerHTML = '<div class="empty-state">请先在左侧选择客户端</div>';
   } else if (!wsFiltered.length) {
-    wsListEl.innerHTML = '<div class="empty-state">暂无工作区。点击上方「🔄 扫描本机 DSH / fishmem 会话」或右上角「+ 新增」。</div>';
+    wsListEl.innerHTML = '<div class="empty-state">暂无工作区。点击上方「🔄 扫描本机 DSH / MemoryCore 会话」或右上角「+ 新增」。</div>';
   } else {
     const clientDefaultLabel = activeClient.defaultModel
       ? `继承客户端（${activeClient.defaultModel}）`
@@ -1348,15 +1348,43 @@ function renderBindings() {
       return `modelhub/${clean}`;
     };
 
+    const parseSessTs = (v) => {
+      if (typeof v === 'number' && Number.isFinite(v)) return v > 1e12 ? v : v * 1000;
+      const t = Date.parse(String(v || ''));
+      return Number.isFinite(t) ? t : 0;
+    };
+    const fmtSessTs = (ts) => {
+      if (!ts) return '—';
+      const d = new Date(ts);
+      return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    };
+
     const qqActiveMap = new Map((state.qqBridgeStatus?.activeSessions || []).map((a) => [a.sessionId, a]));
     const sessOrdered = [...sessFiltered].sort((a, b) => {
-      const qa = qqActiveMap.has(a.sessionKey) ? 0 : 1;
-      const qb = qqActiveMap.has(b.sessionKey) ? 0 : 1;
-      return qa - qb;
+      const ca = parseSessTs(a.createdAt || a.updatedAt || a.lastSeenAt);
+      const cb = parseSessTs(b.createdAt || b.updatedAt || b.lastSeenAt);
+      if (cb !== ca) return cb - ca;
+      const na = String(a.title || a.sessionKey || '');
+      const nb = String(b.title || b.sessionKey || '');
+      const nDiff = na.localeCompare(nb, 'zh-CN');
+      if (nDiff !== 0) return nDiff;
+      const la = parseSessTs(a.lastSeenAt || a.updatedAt || a.createdAt);
+      const lb = parseSessTs(b.lastSeenAt || b.updatedAt || b.createdAt);
+      return lb - la;
     });
 
-    sessListEl.innerHTML = sessOrdered.map((s) => {
-      const timeStr = String(s.lastSeenAt || s.updatedAt || '').replace('T', ' ').slice(5, 16);
+    const threeDaysAgo = Date.now() - 3 * 24 * 60 * 60 * 1000;
+    const recentSess = [];
+    const archivedSess = [];
+    for (const s of sessOrdered) {
+      const lastTs = parseSessTs(s.lastSeenAt || s.updatedAt || s.createdAt);
+      if (lastTs > 0 && lastTs < threeDaysAgo) archivedSess.push(s);
+      else recentSess.push(s);
+    }
+
+    const renderSessCard = (s) => {
+      const cTs = parseSessTs(s.createdAt || s.updatedAt || s.lastSeenAt);
+      const lTs = parseSessTs(s.lastSeenAt || s.updatedAt || s.createdAt);
       const qqTag = qqActiveMap.get(s.sessionKey);
       const expected = expectedDshModelFor(s.effectiveModel);
       const synced = Boolean(expected && s.clientModel && s.clientModel === expected);
@@ -1369,13 +1397,23 @@ function renderBindings() {
         clientCurBadge = `<span>DSH 当前：<code>${escapeHtml(s.clientModel)}</code></span>`;
       }
 
+      const clientLabel = `[${String(activeClient?.name || activeClient?.id || 'CLIENT')}]`;
+      const pathText = String(s.filePath || s.cwd || activeWs?.path || activeWs?.key || '').trim();
+      const arrowHtml = pathText
+        ? `<span style="cursor:pointer;margin-right:4px;user-select:none;" title="展开/收起会话路径" onclick="event.stopPropagation();const p=this.parentElement.nextElementSibling;if(p){const o=p.style.display==='none';p.style.display=o?'block':'none';this.textContent=o?'▾':'▸';}">▸</span>`
+        : '';
+      const pathHtml = pathText
+        ? `<div class="cascade-item-path" style="display:none;font-size:11px;font-weight:400;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px;" title="${escapeHtml(pathText)}">${escapeHtml(pathText)}</div>`
+        : '';
       return `
         <div class="cascade-item" style="cursor:default;${qqTag ? 'border-color:#60a5fa;background:#eff6ff;' : ''}">
           <div class="cascade-item-top">
-            <span class="cascade-item-title" title="${escapeHtml(s.title)}">${qqTag ? `<span class="badge badge-primary" style="margin-right:6px;">💬 ${escapeHtml(qqTag.label)}</span>` : ''}${escapeHtml(s.title)}</span>
+            <span style="font-size:13px;font-weight:700;">建 ${fmtSessTs(cTs)} · 活 ${fmtSessTs(lTs)}</span>
             ${inheritBadgeHtml(s.inheritedFrom, s.effectiveModel)}
           </div>
-          <div class="cascade-item-path">${escapeHtml(s.sessionKey)}${timeStr ? ` · ${escapeHtml(timeStr)}` : ''}</div>
+          <div style="font-size:12.5px;margin-top:3px;" title="${escapeHtml(s.title)}">${qqTag ? `<span class="badge badge-primary" style="margin-right:6px;">💬 ${escapeHtml(qqTag.label)}</span>` : ''}${escapeHtml(clientLabel)} ${escapeHtml(s.title)}</div>
+          <div class="cascade-item-path" style="font-size:11px;font-weight:400;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;" title="${escapeHtml(s.sessionKey)}">${arrowHtml}${escapeHtml(s.sessionKey)}</div>
+          ${pathHtml}
           <div class="client-cur-row">
             <div>${clientCurBadge}</div>
           </div>
@@ -1390,7 +1428,12 @@ function renderBindings() {
           </div>
         </div>
       `;
-    }).join('');
+    };
+
+    sessListEl.innerHTML = recentSess.map(renderSessCard).join('')
+      + (archivedSess.length
+        ? `<details class="archived-sessions" style="margin-top:10px;"><summary class="muted" style="cursor:pointer;font-size:12px;padding:6px 4px;user-select:none;">📦 超过 3 天的历史会话（${archivedSess.length}）</summary>${archivedSess.map(renderSessCard).join('')}</details>`
+        : '');
 
     sessListEl.querySelectorAll('.bind-sess-model').forEach((sel) => {
       sel.addEventListener('change', async () => {
@@ -1772,9 +1815,9 @@ function renderConnect() {
       code: `# PowerShell\n$env:ANTHROPIC_BASE_URL="${anthBase}"\n$env:ANTHROPIC_AUTH_TOKEN="mh-claude-code"\nclaude --model ${firstAlias}\n\n# Bash / Zsh\nANTHROPIC_BASE_URL=${anthBase} ANTHROPIC_AUTH_TOKEN=mh-claude-code claude --model ${firstAlias}`,
     },
     {
-      title: 'fishmem Studio（http://127.0.0.1:3737）',
-      desc: '直接作为单个 OpenAI 兼容 Provider 接入，或点击 fishmem Studio 内的「一键接入 ModelHub」。',
-      code: `Base URL: ${gw}\nAPI Key:  mh-fishmem-studio\n对话模型:  ${firstAlias}\n抽取模型:  extract-cheap`,
+      title: 'MemoryCore Studio（http://127.0.0.1:3737）',
+      desc: '直接作为单个 OpenAI 兼容 Provider 接入，或点击 MemoryCore Studio 内的「一键接入 ModelHub」。',
+      code: `Base URL: ${gw}\nAPI Key:  mh-memorycore-studio\n对话模型:  ${firstAlias}\n抽取模型:  extract-cheap`,
     },
     {
       title: 'Cursor / OpenAI 兼容 IDE',

@@ -117,7 +117,7 @@ export const DEFAULT_ALIASES = [
   {
     id: 'extract-cheap',
     name: '低成本抽取',
-    description: '适合 fishmem 自动记忆抽取、批量分类与摘要任务',
+    description: '适合 MemoryCore 自动记忆抽取、批量分类与摘要任务',
     enabled: true,
     targets: [
       { providerId: 'glm-compat', model: 'glm-4-flash', enabled: true },

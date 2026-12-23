@@ -162,7 +162,7 @@
             <span class="badge badge-primary">实时路由 + 查询接口</span>
           </div>
           <p class="muted small" style="margin:6px 0 0">
-            1. <strong>网关自动生效</strong>：请求 <code>/v1/chat/completions</code> 时携带 <code>X-ModelHub-Source</code>（或 <code>mh-&lt;客户端&gt;</code> Key）、<code>X-ModelHub-Workspace</code> 与 <code>X-ModelHub-Session</code> 请求头（<code>fishmem Studio</code> 已自动透传），网关将实时按「会话 → 工作区 → 客户端」路由并在响应头返回 <code>X-ModelHub-Binding</code>。<br />
+            1. <strong>网关自动生效</strong>：请求 <code>/v1/chat/completions</code> 时携带 <code>X-ModelHub-Source</code>（或 <code>mh-&lt;客户端&gt;</code> Key）、<code>X-ModelHub-Workspace</code> 与 <code>X-ModelHub-Session</code> 请求头（<code>MemoryCore Studio</code> 已自动透传），网关将实时按「会话 → 工作区 → 客户端」路由并在响应头返回 <code>X-ModelHub-Binding</code>。<br />
             2. <strong>主动查询生效模型</strong>：任意脚本或 Harness 可调 <code>GET /api/bindings/resolve?client=dsh&amp;workspace=...&amp;session=...</code> 直接获取当前会话应使用的模型。
           </p>
         </div>
@@ -360,7 +360,7 @@
 
           <div class="card">
             <h3>本地访问令牌管理</h3>
-            <p class="muted small">即使不开启强制校验，也可直接用 <code>mh-fishmem</code> / <code>mh-cursor</code> / <code>mh-dsh</code> 作为占位 Key 来标识来源。如需强鉴权，在此创建专属令牌。</p>
+            <p class="muted small">即使不开启强制校验，也可直接用 <code>mh-memorycore</code> / <code>mh-cursor</code> / <code>mh-dsh</code> 作为占位 Key 来标识来源。如需强鉴权，在此创建专属令牌。</p>
             <div class="token-create-row">
               <input type="text" id="new-token-label" class="input" placeholder="来源标签，如 cursor / dsh / script" />
               <button class="btn btn-secondary" id="create-token-btn" type="button">+ 生成令牌</button>
